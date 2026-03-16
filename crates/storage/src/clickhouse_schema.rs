@@ -2,15 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_CLICKHOUSE_TTL_HOURS: u16 = 2;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Retention settings used when rendering ClickHouse schema DDL.
 pub struct ClickHouseSchemaConfig {
-    pub retention_days: u16,
+    pub ttl_hours: u16,
 }
 
 impl Default for ClickHouseSchemaConfig {
     fn default() -> Self {
-        Self { retention_days: 14 }
+        Self {
+            ttl_hours: DEFAULT_CLICKHOUSE_TTL_HOURS,
+        }
     }
 }
 
@@ -31,11 +35,12 @@ pub fn clickhouse_event_table_ddl(config: ClickHouseSchemaConfig) -> String {
     ingest_ts_mono_ns UInt64,
     source_id String,
     payload_json String
-) ENGINE = MergeTree
-PARTITION BY toYYYYMM(toDateTime(ingest_ts_unix_ms / 1000))
+) ENGINE = MergeTree()
+PARTITION BY toStartOfHour(toDateTime(ingest_ts_unix_ms / 1000))
 ORDER BY (seq_id, ingest_ts_mono_ns)
-TTL toDateTime(ingest_ts_unix_ms / 1000) + INTERVAL {} DAY",
-        config.retention_days.max(1),
+TTL toDateTime(ingest_ts_unix_ms / 1000) + INTERVAL {} HOUR
+SETTINGS merge_with_ttl_timeout = 300",
+        config.ttl_hours.max(1),
     )
 }
 
@@ -45,8 +50,11 @@ mod tests {
 
     #[test]
     fn schema_ddl_contains_retention_interval() {
-        let ddl = clickhouse_event_table_ddl(ClickHouseSchemaConfig { retention_days: 30 });
-        assert!(ddl.contains("INTERVAL 30 DAY"));
+        let ddl = clickhouse_event_table_ddl(ClickHouseSchemaConfig { ttl_hours: 2 });
+        assert!(ddl.contains("INTERVAL 2 HOUR"));
+        assert!(ddl.contains("toStartOfHour"));
+        assert!(ddl.contains("ENGINE = MergeTree()"));
+        assert!(ddl.contains("merge_with_ttl_timeout = 300"));
     }
 
     #[test]

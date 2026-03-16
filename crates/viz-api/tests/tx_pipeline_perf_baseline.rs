@@ -160,6 +160,7 @@ fn build_seeded_state(seeded_transactions: usize) -> (AppState, SeedSummary) {
         live_rpc_searcher_metrics_provider: Arc::new(LiveRpcSearcherMetricsSnapshot::default),
         live_rpc_simulation_metrics_provider: Arc::new(LiveRpcSimulationMetricsSnapshot::default),
         replay_runtime_metrics_provider: Arc::new(viz_api::ReplayRuntimeMetricsSnapshot::default),
+        clickhouse_metrics_provider: Arc::new(storage::ClickHouseMetricsSnapshot::default),
         live_rpc_simulation_status_provider: Arc::new(|_: &str| {
             Option::<LiveRpcSimulationStatusSnapshot>::None
         }),

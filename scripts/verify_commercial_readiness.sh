@@ -11,7 +11,8 @@ echo "[commercial] verifying rpc-backed simulation mode"
 cargo test -p sim-engine --test rpc_backed_mode -- --nocapture
 
 echo "[commercial] verifying storage durability/export checks"
-cargo test -p storage --test wal_recovery -- --nocapture
+cargo test -p storage hydration -- --nocapture
+cargo test -p storage clickhouse_http_sink -- --nocapture
 cargo test -p storage --test parquet_export -- --nocapture
 
 echo "[commercial] verifying viz-api auth/quota protections"

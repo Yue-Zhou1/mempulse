@@ -3,3 +3,7 @@ worktrees/
 /target/
 node_modules/
 apps/web-ui/dist/
+.clickhouse/
+clickhouse_store/
+clickhouse-server.log
+clickhouse-server.err.log

@@ -4,7 +4,7 @@
 
 mod backfill;
 mod clickhouse_schema;
-mod wal;
+mod hydration;
 
 use ahash::RandomState;
 use anyhow::{Result as AnyResult, anyhow};
@@ -23,17 +23,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::{fs, path::PathBuf};
+use std::{env, fs};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::MissedTickBehavior;
 
 pub use backfill::{BackfillConfig, BackfillSummary, BackfillWriter};
 pub use clickhouse_schema::{
-    ClickHouseSchemaConfig, clickhouse_event_table_ddl, clickhouse_schema_ddl,
+    ClickHouseSchemaConfig, DEFAULT_CLICKHOUSE_TTL_HOURS, clickhouse_event_table_ddl,
+    clickhouse_schema_ddl,
 };
-pub use wal::StorageWal;
+pub use hydration::HydrationService;
 
 /// Hash map alias used for hot-path in-memory indices.
 pub type FastMap<K, V> = HashMap<K, V, RandomState>;
@@ -44,10 +46,8 @@ type Result<T> = std::result::Result<T, StorageError>;
 type SharedError = Arc<dyn StdError + Send + Sync>;
 
 #[derive(Clone, Debug, thiserror::Error)]
-/// Errors surfaced by storage, WAL, ClickHouse, and export operations.
+/// Errors surfaced by storage, ClickHouse, and export operations.
 pub enum StorageError {
-    #[error("WAL write failed: {0}")]
-    WalWrite(SharedError),
     #[error("ClickHouse batch failed: {0}")]
     ClickHouseBatch(SharedError),
     #[error("Parquet export failed: {0}")]
@@ -64,13 +64,6 @@ impl StorageError {
         Arc::from(error.into())
     }
 
-    fn wal_write<E>(error: E) -> Self
-    where
-        E: Into<Box<dyn StdError + Send + Sync>>,
-    {
-        Self::WalWrite(Self::into_shared_error(error))
-    }
-
     fn clickhouse_batch<E>(error: E) -> Self
     where
         E: Into<Box<dyn StdError + Send + Sync>>,
@@ -83,6 +76,46 @@ impl StorageError {
         E: Into<Box<dyn StdError + Send + Sync>>,
     {
         Self::ParquetExport(Self::into_shared_error(error))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ClickHouseEventRow {
+    seq_id: u64,
+    ingest_ts_unix_ms: i64,
+    ingest_ts_mono_ns: u64,
+    source_id: String,
+    payload_json: String,
+}
+
+impl ClickHouseEventRow {
+    fn from_event(event: &EventEnvelope) -> Result<Self> {
+        Ok(Self {
+            seq_id: event.seq_id,
+            ingest_ts_unix_ms: event.ingest_ts_unix_ms,
+            ingest_ts_mono_ns: event.ingest_ts_mono_ns,
+            source_id: event.source_id.as_str().to_owned(),
+            payload_json: serde_json::to_string(&event.payload).map_err(|err| {
+                StorageError::clickhouse_batch(std::io::Error::other(format!(
+                    "serialize event payload: {err}"
+                )))
+            })?,
+        })
+    }
+
+    pub(crate) fn into_event(self) -> Result<EventEnvelope> {
+        let payload = serde_json::from_str(&self.payload_json).map_err(|err| {
+            StorageError::clickhouse_batch(std::io::Error::other(format!(
+                "deserialize event payload: {err}"
+            )))
+        })?;
+        Ok(EventEnvelope {
+            seq_id: self.seq_id,
+            ingest_ts_unix_ms: self.ingest_ts_unix_ms,
+            ingest_ts_mono_ns: self.ingest_ts_mono_ns,
+            source_id: SourceId::new(self.source_id),
+            payload,
+        })
     }
 }
 
@@ -679,124 +712,21 @@ impl InMemoryStorage {
     fn bump_read_model_revision(&mut self) {
         self.read_model_revision = self.read_model_revision.saturating_add(1);
     }
+
+    /// Replays pre-sequenced event envelopes directly into the in-memory projections.
+    pub fn apply_event_envelopes(&mut self, events: &[EventEnvelope]) -> u64 {
+        let mut max_seq_id = 0;
+        for event in events {
+            apply_envelope(self, event);
+            max_seq_id = max_seq_id.max(event.seq_id);
+        }
+        max_seq_id
+    }
 }
 
 impl EventStore for InMemoryStorage {
     fn append_event(&mut self, event: EventEnvelope) {
-        let start = Instant::now();
-
-        if let EventPayload::TxDecoded(decoded) = &event.payload {
-            self.track_recent_transaction(RecentTransactionRecord {
-                hash: decoded.hash,
-                sender: decoded.sender,
-                nonce: decoded.nonce,
-                tx_type: decoded.tx_type,
-                seen_unix_ms: event.ingest_ts_unix_ms,
-                source_id: event.source_id.0.clone(),
-            });
-        }
-        if let EventPayload::TxConfirmedFinal(confirmed) = &event.payload {
-            let _ = confirmed;
-            self.latest_finalized_block_unix_ms = Some(
-                self.latest_finalized_block_unix_ms
-                    .unwrap_or_default()
-                    .max(event.ingest_ts_unix_ms),
-            );
-        }
-
-        // Event append is the authority boundary; flat tables are derived here so replay and live
-        // ingest drive the same projection code path.
-        if let EventPayload::CandidateQueued(queued) = &event.payload {
-            self.upsert_opportunity(project_opportunity_from_candidate(queued));
-        }
-        if let EventPayload::AssemblyDecisionApplied(applied) = &event.payload {
-            self.upsert_builder_lifecycle(project_builder_lifecycle(
-                applied,
-                event.ingest_ts_unix_ms,
-            ));
-        }
-
-        let lifecycle_update = match &event.payload {
-            EventPayload::TxDecoded(decoded) => Some(TxLifecycleRecord {
-                hash: decoded.hash,
-                status: "pending".to_owned(),
-                reason: None,
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxDropped(dropped) => Some(TxLifecycleRecord {
-                hash: dropped.hash,
-                status: "dropped".to_owned(),
-                reason: Some(dropped.reason.clone()),
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxConfirmedProvisional(confirmed) => Some(TxLifecycleRecord {
-                hash: confirmed.hash,
-                status: "confirmed_provisional".to_owned(),
-                reason: Some(format!(
-                    "block={}:{}",
-                    confirmed.block_number,
-                    format_hash(&confirmed.block_hash)
-                )),
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxConfirmedFinal(confirmed) => Some(TxLifecycleRecord {
-                hash: confirmed.hash,
-                status: "confirmed_final".to_owned(),
-                reason: Some(format!(
-                    "block={}:{}",
-                    confirmed.block_number,
-                    format_hash(&confirmed.block_hash)
-                )),
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxReplaced(replaced) => Some(TxLifecycleRecord {
-                hash: replaced.hash,
-                status: "replaced".to_owned(),
-                reason: Some(format_hash(&replaced.replaced_by)),
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxReorged(reorged) => Some(TxLifecycleRecord {
-                hash: reorged.hash,
-                status: "pending".to_owned(),
-                reason: Some("reorg_reopened".to_owned()),
-                updated_unix_ms: event.ingest_ts_unix_ms,
-            }),
-            EventPayload::TxSeen(_)
-            | EventPayload::TxFetched(_)
-            | EventPayload::CandidateQueued(_)
-            | EventPayload::SimDispatched(_)
-            | EventPayload::OppDetected(_)
-            | EventPayload::SimCompleted(_)
-            | EventPayload::AssemblyDecisionApplied(_)
-            | EventPayload::BundleSubmitted(_)
-            | EventPayload::TxReady(_)
-            | EventPayload::TxBlocked(_) => None,
-        };
-        if let Some(record) = lifecycle_update {
-            self.upsert_tx_lifecycle(record);
-        }
-
-        let append_to_tail = match self.event_index.last() {
-            None => true,
-            Some(last) => !cmp_deterministic(last, &event).is_gt(),
-        };
-        if append_to_tail {
-            self.event_index.push(event.clone());
-        } else {
-            let insert_at = self
-                .event_index
-                .partition_point(|existing| cmp_deterministic(existing, &event).is_lt());
-            self.event_index.insert(insert_at, event.clone());
-        }
-        self.events.push_back(event);
-        while self.events.len() > self.config.event_capacity {
-            if let Some(old_event) = self.events.pop_front() {
-                remove_event_from_sorted_index(&mut self.event_index, &old_event);
-            }
-        }
-
-        self.record_write_latency(start.elapsed().as_nanos() as u64);
-        self.bump_read_model_revision();
+        apply_envelope(self, &event);
     }
 
     fn list_events(&self) -> Vec<EventEnvelope> {
@@ -816,6 +746,122 @@ impl EventStore for InMemoryStorage {
     fn latest_seq_id(&self) -> Option<u64> {
         self.event_index.last().map(|event| event.seq_id)
     }
+}
+
+fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
+    let start = Instant::now();
+
+    if let EventPayload::TxDecoded(decoded) = &event.payload {
+        storage.track_recent_transaction(RecentTransactionRecord {
+            hash: decoded.hash,
+            sender: decoded.sender,
+            nonce: decoded.nonce,
+            tx_type: decoded.tx_type,
+            seen_unix_ms: event.ingest_ts_unix_ms,
+            source_id: event.source_id.0.clone(),
+        });
+    }
+    if let EventPayload::TxConfirmedFinal(confirmed) = &event.payload {
+        let _ = confirmed;
+        storage.latest_finalized_block_unix_ms = Some(
+            storage
+                .latest_finalized_block_unix_ms
+                .unwrap_or_default()
+                .max(event.ingest_ts_unix_ms),
+        );
+    }
+
+    // Event append is the authority boundary; flat tables are derived here so replay and live
+    // ingest drive the same projection code path.
+    if let EventPayload::CandidateQueued(queued) = &event.payload {
+        storage.upsert_opportunity(project_opportunity_from_candidate(queued));
+    }
+    if let EventPayload::AssemblyDecisionApplied(applied) = &event.payload {
+        storage
+            .upsert_builder_lifecycle(project_builder_lifecycle(applied, event.ingest_ts_unix_ms));
+    }
+
+    let lifecycle_update = match &event.payload {
+        EventPayload::TxDecoded(decoded) => Some(TxLifecycleRecord {
+            hash: decoded.hash,
+            status: "pending".to_owned(),
+            reason: None,
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxDropped(dropped) => Some(TxLifecycleRecord {
+            hash: dropped.hash,
+            status: "dropped".to_owned(),
+            reason: Some(dropped.reason.clone()),
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxConfirmedProvisional(confirmed) => Some(TxLifecycleRecord {
+            hash: confirmed.hash,
+            status: "confirmed_provisional".to_owned(),
+            reason: Some(format!(
+                "block={}:{}",
+                confirmed.block_number,
+                format_hash(&confirmed.block_hash)
+            )),
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxConfirmedFinal(confirmed) => Some(TxLifecycleRecord {
+            hash: confirmed.hash,
+            status: "confirmed_final".to_owned(),
+            reason: Some(format!(
+                "block={}:{}",
+                confirmed.block_number,
+                format_hash(&confirmed.block_hash)
+            )),
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxReplaced(replaced) => Some(TxLifecycleRecord {
+            hash: replaced.hash,
+            status: "replaced".to_owned(),
+            reason: Some(format_hash(&replaced.replaced_by)),
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxReorged(reorged) => Some(TxLifecycleRecord {
+            hash: reorged.hash,
+            status: "pending".to_owned(),
+            reason: Some("reorg_reopened".to_owned()),
+            updated_unix_ms: event.ingest_ts_unix_ms,
+        }),
+        EventPayload::TxSeen(_)
+        | EventPayload::TxFetched(_)
+        | EventPayload::CandidateQueued(_)
+        | EventPayload::SimDispatched(_)
+        | EventPayload::OppDetected(_)
+        | EventPayload::SimCompleted(_)
+        | EventPayload::AssemblyDecisionApplied(_)
+        | EventPayload::BundleSubmitted(_)
+        | EventPayload::TxReady(_)
+        | EventPayload::TxBlocked(_) => None,
+    };
+    if let Some(record) = lifecycle_update {
+        storage.upsert_tx_lifecycle(record);
+    }
+
+    let append_to_tail = match storage.event_index.last() {
+        None => true,
+        Some(last) => !cmp_deterministic(last, event).is_gt(),
+    };
+    if append_to_tail {
+        storage.event_index.push(event.clone());
+    } else {
+        let insert_at = storage
+            .event_index
+            .partition_point(|existing| cmp_deterministic(existing, event).is_lt());
+        storage.event_index.insert(insert_at, event.clone());
+    }
+    storage.events.push_back(event.clone());
+    while storage.events.len() > storage.config.event_capacity {
+        if let Some(old_event) = storage.events.pop_front() {
+            remove_event_from_sorted_index(&mut storage.event_index, &old_event);
+        }
+    }
+
+    storage.record_write_latency(start.elapsed().as_nanos() as u64);
+    storage.bump_read_model_revision();
 }
 
 #[derive(Clone, Debug)]
@@ -843,7 +889,7 @@ pub struct StorageWriterConfig {
     pub queue_capacity: usize,
     pub flush_batch_size: usize,
     pub flush_interval_ms: u64,
-    pub wal_path: Option<PathBuf>,
+    pub initial_seq_id: u64,
 }
 
 impl Default for StorageWriterConfig {
@@ -852,10 +898,148 @@ impl Default for StorageWriterConfig {
             queue_capacity: 8_192,
             flush_batch_size: 512,
             flush_interval_ms: 500,
-            wal_path: None,
+            initial_seq_id: 0,
         }
     }
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+/// Environment-backed ClickHouse configuration for batch export.
+pub struct ClickHouseConfig {
+    pub url: String,
+    pub database: String,
+    pub enabled: bool,
+    pub ttl_hours: u16,
+    pub batch_size: usize,
+    pub flush_interval_ms: u64,
+    pub retry_attempts: u32,
+    pub retry_backoff_ms: u64,
+    pub request_timeout_ms: u64,
+}
+
+impl Default for ClickHouseConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://localhost:8123".to_owned(),
+            database: "mev_v2".to_owned(),
+            enabled: true,
+            ttl_hours: DEFAULT_CLICKHOUSE_TTL_HOURS,
+            batch_size: 512,
+            flush_interval_ms: 500,
+            retry_attempts: 3,
+            retry_backoff_ms: 100,
+            request_timeout_ms: 5_000,
+        }
+    }
+}
+
+impl ClickHouseConfig {
+    pub fn from_env() -> Self {
+        fn read_string(key: &str, default: String) -> String {
+            match env::var(key) {
+                Ok(value) if !value.trim().is_empty() => value,
+                Ok(value) => {
+                    tracing::warn!(
+                        env_var = key,
+                        value = %value,
+                        "invalid empty ClickHouse env override; using default"
+                    );
+                    default
+                }
+                Err(_) => default,
+            }
+        }
+
+        fn read_parsed<T>(key: &str, default: T) -> T
+        where
+            T: std::str::FromStr + Copy,
+            T::Err: std::fmt::Display,
+        {
+            match env::var(key) {
+                Ok(value) => match value.parse::<T>() {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        tracing::warn!(
+                            env_var = key,
+                            value = %value,
+                            error = %err,
+                            "failed to parse ClickHouse env override; using default"
+                        );
+                        default
+                    }
+                },
+                Err(_) => default,
+            }
+        }
+
+        let defaults = Self::default();
+        Self {
+            url: read_string("VIZ_API_CLICKHOUSE_URL", defaults.url),
+            database: read_string("VIZ_API_CLICKHOUSE_DATABASE", defaults.database),
+            enabled: read_parsed("VIZ_API_CLICKHOUSE_ENABLED", defaults.enabled),
+            ttl_hours: read_parsed("VIZ_API_CLICKHOUSE_TTL_HOURS", defaults.ttl_hours),
+            batch_size: read_parsed("VIZ_API_CLICKHOUSE_BATCH_SIZE", defaults.batch_size),
+            flush_interval_ms: read_parsed(
+                "VIZ_API_CLICKHOUSE_FLUSH_INTERVAL_MS",
+                defaults.flush_interval_ms,
+            ),
+            retry_attempts: read_parsed(
+                "VIZ_API_CLICKHOUSE_RETRY_ATTEMPTS",
+                defaults.retry_attempts,
+            ),
+            retry_backoff_ms: read_parsed(
+                "VIZ_API_CLICKHOUSE_RETRY_BACKOFF_MS",
+                defaults.retry_backoff_ms,
+            ),
+            request_timeout_ms: read_parsed(
+                "VIZ_API_CLICKHOUSE_REQUEST_TIMEOUT_MS",
+                defaults.request_timeout_ms,
+            ),
+        }
+    }
+
+    pub fn insert_url(&self) -> String {
+        format!(
+            "{}/?query=INSERT+INTO+{}.events+FORMAT+JSONEachRow",
+            self.url.trim_end_matches('/'),
+            self.database
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+/// Shared atomic counters for ClickHouse write and hydration observability.
+pub struct ClickHouseMetrics {
+    pub batch_drop_total: AtomicU64,
+    pub batch_insert_total: AtomicU64,
+    pub last_batch_duration_ms: AtomicU64,
+    pub hydration_events_total: AtomicU64,
+    pub hydration_duration_ms: AtomicU64,
+}
+
+impl ClickHouseMetrics {
+    pub fn snapshot(&self) -> ClickHouseMetricsSnapshot {
+        ClickHouseMetricsSnapshot {
+            batch_drop_total: self.batch_drop_total.load(Ordering::Relaxed),
+            batch_insert_total: self.batch_insert_total.load(Ordering::Relaxed),
+            last_batch_duration_ms: self.last_batch_duration_ms.load(Ordering::Relaxed),
+            hydration_events_total: self.hydration_events_total.load(Ordering::Relaxed),
+            hydration_duration_ms: self.hydration_duration_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Plain snapshot of ClickHouse metrics for read-only consumers.
+pub struct ClickHouseMetricsSnapshot {
+    pub batch_drop_total: u64,
+    pub batch_insert_total: u64,
+    pub last_batch_duration_ms: u64,
+    pub hydration_events_total: u64,
+    pub hydration_duration_ms: u64,
+}
+
+pub type ClickHouseMetricsProvider = Arc<dyn Fn() -> ClickHouseMetricsSnapshot + Send + Sync>;
 
 #[derive(Clone)]
 /// Handle used by producers to enqueue writes into the storage writer task.
@@ -957,50 +1141,52 @@ impl ClickHouseBatchSink for NoopClickHouseSink {
 /// HTTP-backed ClickHouse sink that writes NDJSON batches.
 pub struct ClickHouseHttpSink {
     client: reqwest::Client,
+    config: ClickHouseConfig,
+    metrics: Arc<ClickHouseMetrics>,
     insert_url: String,
 }
 
 impl ClickHouseHttpSink {
-    /// Creates a ClickHouse sink for the given insert endpoint.
-    pub fn new(insert_url: impl Into<String>) -> AnyResult<Self> {
+    /// Creates a ClickHouse sink for the configured ClickHouse endpoint.
+    pub fn new(config: ClickHouseConfig, metrics: Arc<ClickHouseMetrics>) -> AnyResult<Self> {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_millis(config.request_timeout_ms.max(1)))
             .build()
             .map_err(|err| anyhow!("build clickhouse http client: {err}"))?;
         Ok(Self {
             client,
-            insert_url: insert_url.into(),
+            insert_url: config.insert_url(),
+            config,
+            metrics,
         })
     }
 
-    /// Builds a sink from `CLICKHOUSE_EVENTS_INSERT_URL` when configured.
-    pub fn from_env() -> AnyResult<Option<Self>> {
-        let url = match std::env::var("CLICKHOUSE_EVENTS_INSERT_URL") {
-            Ok(value) if !value.trim().is_empty() => value,
-            _ => return Ok(None),
-        };
-        Self::new(url).map(Some)
-    }
-}
-
-#[async_trait]
-impl ClickHouseBatchSink for ClickHouseHttpSink {
-    async fn flush_event_batch(&self, events: Vec<EventEnvelope>) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
+    /// Builds a sink from env and shares metrics with the caller.
+    pub fn from_env_with_metrics(metrics: Arc<ClickHouseMetrics>) -> AnyResult<Option<Self>> {
+        let config = ClickHouseConfig::from_env();
+        if !config.enabled {
+            return Ok(None);
         }
+        Self::new(config, metrics).map(Some)
+    }
 
+    fn serialize_event_batch(events: &[EventEnvelope]) -> Result<String> {
         let mut body = String::new();
         for event in events {
-            let encoded = serde_json::to_string(&event).map_err(|err| {
+            let row = ClickHouseEventRow::from_event(event)?;
+            let encoded = serde_json::to_string(&row).map_err(|err| {
                 StorageError::clickhouse_batch(std::io::Error::other(format!(
-                    "serialize event: {err}"
+                    "serialize clickhouse row: {err}"
                 )))
             })?;
             body.push_str(&encoded);
             body.push('\n');
         }
+        Ok(body)
+    }
 
+    async fn send_batch(&self, body: String) -> Result<u64> {
+        let started = Instant::now();
         self.client
             .post(&self.insert_url)
             .header("content-type", "application/x-ndjson")
@@ -1019,8 +1205,62 @@ impl ClickHouseBatchSink for ClickHouseHttpSink {
                     "clickhouse insert returned error status: {err}"
                 )))
             })?;
+        Ok(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+}
 
-        Ok(())
+#[async_trait]
+impl ClickHouseBatchSink for ClickHouseHttpSink {
+    async fn flush_event_batch(&self, events: Vec<EventEnvelope>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
+        let body = Self::serialize_event_batch(&events)?;
+        let attempts = self.config.retry_attempts.max(1);
+        let mut last_error = None;
+
+        for attempt in 0..attempts {
+            match self.send_batch(body.clone()).await {
+                Ok(duration_ms) => {
+                    self.metrics
+                        .batch_insert_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .last_batch_duration_ms
+                        .store(duration_ms, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                    if attempt + 1 < attempts {
+                        let multiplier = 1_u64.checked_shl(attempt).unwrap_or(u64::MAX);
+                        let backoff_ms = self
+                            .config
+                            .retry_backoff_ms
+                            .max(1)
+                            .saturating_mul(multiplier);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                }
+            }
+        }
+
+        self.metrics
+            .batch_drop_total
+            .fetch_add(1, Ordering::Relaxed);
+        let err = last_error.unwrap_or_else(|| {
+            StorageError::clickhouse_batch(std::io::Error::other(
+                "clickhouse batch flush failed without a concrete error",
+            ))
+        });
+        tracing::error!(
+            error = %err,
+            insert_url = %self.insert_url,
+            attempts,
+            "clickhouse batch flush exhausted retries"
+        );
+        Err(err)
     }
 }
 
@@ -1034,35 +1274,15 @@ pub fn spawn_single_writer(
         queue_capacity: config.queue_capacity.max(1),
         flush_batch_size: config.flush_batch_size.max(1),
         flush_interval_ms: config.flush_interval_ms.max(1),
-        wal_path: config.wal_path,
+        initial_seq_id: config.initial_seq_id,
     };
-    let wal = config
-        .wal_path
-        .and_then(|path| match StorageWal::new(path) {
-            Ok(wal) => Some(wal),
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to initialize storage WAL");
-                None
-            }
-        });
-
-    if let Some(wal) = wal.as_ref() {
-        match wal.recover_events() {
-            Ok(events) => {
-                if !events.is_empty() {
-                    let mut guard = storage.write();
-                    for event in events {
-                        guard.append_event(event);
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to recover events from storage WAL");
-            }
-        }
-    }
-
-    let mut sequencer = GlobalSequencer::from_latest_seq_id(storage.read().latest_seq_id());
+    let latest_seq_id = storage
+        .read()
+        .latest_seq_id()
+        .unwrap_or(0)
+        .max(config.initial_seq_id);
+    let mut sequencer =
+        GlobalSequencer::from_latest_seq_id((latest_seq_id > 0).then_some(latest_seq_id));
 
     let (tx, mut rx) = mpsc::channel::<StorageWriteOp>(config.queue_capacity);
 
@@ -1081,25 +1301,25 @@ pub fn spawn_single_writer(
 
                     {
                         let mut guard = storage.write();
-                        // Sequence assignment, WAL persistence, and read-model mutation happen in
-                        // one place so all producers observe the same ordering semantics.
-                        apply_write_op(&mut guard, op, &mut batch, wal.as_ref(), &mut sequencer);
+                        // Sequence assignment and read-model mutation happen in one place so all
+                        // producers observe the same ordering semantics.
+                        apply_write_op(&mut guard, op, &mut batch, &mut sequencer);
                     }
 
                     if batch.len() >= config.flush_batch_size {
-                        flush_batch(&sink, &mut batch, wal.as_ref()).await;
+                        flush_batch(&sink, &mut batch).await;
                     }
                 }
                 _ = ticker.tick() => {
                     if !batch.is_empty() {
-                        flush_batch(&sink, &mut batch, wal.as_ref()).await;
+                        flush_batch(&sink, &mut batch).await;
                     }
                 }
             }
         }
 
         if !batch.is_empty() {
-            flush_batch(&sink, &mut batch, wal.as_ref()).await;
+            flush_batch(&sink, &mut batch).await;
         }
     });
 
@@ -1110,18 +1330,12 @@ fn apply_write_op(
     storage: &mut InMemoryStorage,
     op: StorageWriteOp,
     batch: &mut Vec<EventEnvelope>,
-    wal: Option<&StorageWal>,
     sequencer: &mut GlobalSequencer,
 ) {
     match op {
         StorageWriteOp::AppendEvent(event) => {
             let event = sequencer.assign(event);
-            if let Some(wal) = wal
-                && let Err(err) = wal.append_event(&event)
-            {
-                tracing::warn!(error = %err, "failed to append event to storage WAL");
-            }
-            storage.append_event(event.clone());
+            apply_envelope(storage, &event);
             batch.push(event);
         }
         StorageWriteOp::AppendPayload {
@@ -1137,12 +1351,7 @@ fn apply_write_op(
                 source_id,
                 payload,
             });
-            if let Some(wal) = wal
-                && let Err(err) = wal.append_event(&event)
-            {
-                tracing::warn!(error = %err, "failed to append event to storage WAL");
-            }
-            storage.append_event(event.clone());
+            apply_envelope(storage, &event);
             batch.push(event);
         }
         StorageWriteOp::UpsertTxSeen(record) => storage.upsert_tx_seen(record),
@@ -1157,21 +1366,13 @@ fn apply_write_op(
     }
 }
 
-async fn flush_batch(
-    sink: &Arc<dyn ClickHouseBatchSink>,
-    batch: &mut Vec<EventEnvelope>,
-    wal: Option<&StorageWal>,
-) {
+async fn flush_batch(sink: &Arc<dyn ClickHouseBatchSink>, batch: &mut Vec<EventEnvelope>) {
     if batch.is_empty() {
         return;
     }
     let pending = std::mem::take(batch);
     if let Err(err) = sink.flush_event_batch(pending).await {
         tracing::warn!(error = %err, "clickhouse batch flush failed");
-    } else if let Some(wal) = wal
-        && let Err(err) = wal.clear()
-    {
-        tracing::warn!(error = %err, "failed to clear storage WAL after flush");
     }
 }
 
@@ -1334,17 +1535,133 @@ mod tests {
     use super::*;
     use common::SourceId;
     use event_log::{EventPayload, TxConfirmed, TxDecoded, TxReorged, TxSeen};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Debug)]
+    struct CapturedHttpRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct TestHttpResponse {
+        status_code: u16,
+        body: String,
+        content_type: &'static str,
+    }
+
+    async fn spawn_http_test_server(
+        responses: Vec<TestHttpResponse>,
+    ) -> (
+        String,
+        Arc<RwLock<Vec<CapturedHttpRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test http listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let requests = Arc::new(RwLock::new(Vec::new()));
+        let responses = Arc::new(RwLock::new(std::collections::VecDeque::from(responses)));
+        let requests_handle = requests.clone();
+        let responses_handle = responses.clone();
+        let join = tokio::spawn(async move {
+            loop {
+                let response = {
+                    let mut guard = responses_handle.write();
+                    guard.pop_front()
+                };
+                let Some(response) = response else {
+                    break;
+                };
+
+                let (mut socket, _) = listener.accept().await.expect("accept test http client");
+                let request = read_http_request(&mut socket)
+                    .await
+                    .expect("read test http request");
+                requests_handle.write().push(request);
+
+                let status_text = match response.status_code {
+                    200 => "OK",
+                    500 => "Internal Server Error",
+                    _ => "Test Response",
+                };
+                let reply = format!(
+                    "HTTP/1.1 {} {}\r\ncontent-length: {}\r\ncontent-type: {}\r\nconnection: close\r\n\r\n{}",
+                    response.status_code,
+                    status_text,
+                    response.body.len(),
+                    response.content_type,
+                    response.body
+                );
+                socket
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write test http response");
+            }
+        });
+
+        (format!("http://{addr}"), requests, join)
+    }
+
+    async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> std::io::Result<CapturedHttpRequest> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let bytes_read = socket.read(&mut chunk).await?;
+            if bytes_read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "http request closed before headers",
+                ));
+            }
+            buffer.extend_from_slice(&chunk[..bytes_read]);
+            if let Some(offset) = find_http_header_end(&buffer) {
+                break offset;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+        let mut lines = headers.lines();
+        let request_line = lines.next().unwrap_or_default();
+        let mut request_line_parts = request_line.split_whitespace();
+        let method = request_line_parts.next().unwrap_or_default().to_owned();
+        let path = request_line_parts.next().unwrap_or_default().to_owned();
+        let content_length = lines
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    return value.trim().parse::<usize>().ok();
+                }
+                None
+            })
+            .unwrap_or(0);
+
+        while buffer.len().saturating_sub(header_end) < content_length {
+            let bytes_read = socket.read(&mut chunk).await?;
+            if bytes_read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..bytes_read]);
+        }
+
+        let body_end = header_end.saturating_add(content_length).min(buffer.len());
+        let body = String::from_utf8_lossy(&buffer[header_end..body_end]).into_owned();
+        Ok(CapturedHttpRequest { method, path, body })
+    }
+
+    fn find_http_header_end(buffer: &[u8]) -> Option<usize> {
+        buffer
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| index + 4)
+    }
 
     fn hash(v: u8) -> TxHash {
         [v; 32]
-    }
-
-    fn unique_temp_path(label: &str) -> PathBuf {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock should be after unix epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("prototype03-storage-{label}-{now}"))
     }
 
     fn decoded_event(seq: u64, v: u8) -> EventEnvelope {
@@ -1623,7 +1940,7 @@ mod tests {
                 queue_capacity: 32,
                 flush_batch_size: 2,
                 flush_interval_ms: 5,
-                wal_path: None,
+                initial_seq_id: 0,
             },
         );
 
@@ -1655,6 +1972,156 @@ mod tests {
         flush(&sink).await.expect("flush through arc wrapper");
     }
 
+    #[test]
+    fn clickhouse_config_defaults_match_expected_values() {
+        let config = ClickHouseConfig::default();
+
+        assert_eq!(config.url, "http://localhost:8123");
+        assert_eq!(config.database, "mev_v2");
+        assert!(config.enabled);
+        assert_eq!(config.ttl_hours, 2);
+        assert_eq!(config.batch_size, 512);
+        assert_eq!(config.flush_interval_ms, 500);
+        assert_eq!(config.retry_attempts, 3);
+        assert_eq!(config.retry_backoff_ms, 100);
+        assert_eq!(config.request_timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn clickhouse_config_insert_url_format() {
+        let config = ClickHouseConfig {
+            url: "http://localhost:8123".to_owned(),
+            database: "analytics".to_owned(),
+            ..ClickHouseConfig::default()
+        };
+
+        assert_eq!(
+            config.insert_url(),
+            "http://localhost:8123/?query=INSERT+INTO+analytics.events+FORMAT+JSONEachRow"
+        );
+    }
+
+    #[test]
+    fn clickhouse_metrics_increment_and_snapshot() {
+        let metrics = ClickHouseMetrics::default();
+
+        metrics.batch_drop_total.fetch_add(2, Ordering::Relaxed);
+        metrics.batch_insert_total.fetch_add(3, Ordering::Relaxed);
+        metrics.last_batch_duration_ms.store(55, Ordering::Relaxed);
+        metrics
+            .hydration_events_total
+            .fetch_add(7, Ordering::Relaxed);
+        metrics.hydration_duration_ms.store(144, Ordering::Relaxed);
+
+        assert_eq!(
+            metrics.snapshot(),
+            ClickHouseMetricsSnapshot {
+                batch_drop_total: 2,
+                batch_insert_total: 3,
+                last_batch_duration_ms: 55,
+                hydration_events_total: 7,
+                hydration_duration_ms: 144,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn clickhouse_http_sink_retries_on_transient_failure() {
+        let (url, requests, server) = spawn_http_test_server(vec![
+            TestHttpResponse {
+                status_code: 500,
+                body: "fail".to_owned(),
+                content_type: "text/plain",
+            },
+            TestHttpResponse {
+                status_code: 200,
+                body: String::new(),
+                content_type: "text/plain",
+            },
+        ])
+        .await;
+        let metrics = Arc::new(ClickHouseMetrics::default());
+        let sink = ClickHouseHttpSink::new(
+            ClickHouseConfig {
+                url,
+                retry_attempts: 2,
+                retry_backoff_ms: 1,
+                ..ClickHouseConfig::default()
+            },
+            metrics.clone(),
+        )
+        .expect("construct clickhouse sink");
+
+        sink.flush_event_batch(vec![decoded_event(1, 7)])
+            .await
+            .expect("transient failure should retry and recover");
+
+        assert_eq!(metrics.batch_insert_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.batch_drop_total.load(Ordering::Relaxed), 0);
+        let captured = requests.read().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].method, "POST");
+        assert!(captured[0].path.contains("INSERT+INTO+mev_v2.events"));
+        assert!(!captured[0].body.is_empty());
+
+        server.abort();
+    }
+
+    #[test]
+    fn clickhouse_http_sink_ndjson_serialization() {
+        let body = ClickHouseHttpSink::serialize_event_batch(&[
+            decoded_event(1, 7),
+            seen_event(2, "rpc-mainnet", 8),
+        ])
+        .expect("serialize clickhouse batch");
+
+        let lines = body.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let row: serde_json::Value =
+                serde_json::from_str(line).expect("line should be valid json");
+            assert!(row.get("seq_id").is_some());
+            assert!(row.get("ingest_ts_unix_ms").is_some());
+            assert!(row.get("ingest_ts_mono_ns").is_some());
+            assert!(row.get("source_id").is_some());
+            let payload_json = row
+                .get("payload_json")
+                .and_then(serde_json::Value::as_str)
+                .expect("payload_json should be a string");
+            let payload: serde_json::Value =
+                serde_json::from_str(payload_json).expect("payload_json should decode");
+            assert!(payload.get("type").is_some());
+            assert!(payload.get("data").is_some());
+
+            let typed_row: ClickHouseEventRow =
+                serde_json::from_str(line).expect("typed row should deserialize");
+            let envelope = typed_row.into_event().expect("typed row should round-trip");
+            assert!(matches!(
+                envelope.payload,
+                EventPayload::TxDecoded(_) | EventPayload::TxSeen(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn apply_event_envelopes_hydrates_tx_decoded_projection() {
+        let mut store = InMemoryStorage::default();
+        let event = decoded_event(42, 9);
+
+        let max_seq_id = store.apply_event_envelopes(std::slice::from_ref(&event));
+
+        let recent = store.recent_transactions(10);
+        assert_eq!(max_seq_id, 42);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].hash, hash(9));
+        assert_eq!(
+            store
+                .tx_lifecycle_by_hash(&hash(9))
+                .map(|row| row.status.as_str()),
+            Some("pending")
+        );
+    }
+
     #[tokio::test]
     async fn single_writer_assigns_global_sequence_for_colliding_lane_seq_ids() {
         let storage = Arc::new(RwLock::new(InMemoryStorage::with_config(StorageConfig {
@@ -1671,7 +2138,7 @@ mod tests {
                 queue_capacity: 32,
                 flush_batch_size: 16,
                 flush_interval_ms: 20,
-                wal_path: None,
+                initial_seq_id: 0,
             },
         );
 
@@ -1811,24 +2278,17 @@ mod tests {
         assert!(message.contains("parquet export is not wired in this crate yet"));
     }
 
-    #[test]
-    fn wal_initialization_errors_are_labeled_as_wal_failures() {
-        let blocking_parent = unique_temp_path("wal-parent-file");
-        std::fs::write(&blocking_parent, b"not a directory").expect("create blocking file");
-
-        let err = StorageWal::new(blocking_parent.join("events.log"))
-            .expect_err("storage wal should reject file parents");
-
-        let message = err.to_string();
-        assert!(message.contains("WAL write failed:"));
-        assert!(message.contains("create WAL parent directory"));
-
-        let _ = std::fs::remove_file(blocking_parent);
-    }
-
     #[tokio::test]
     async fn clickhouse_flush_errors_are_labeled_as_batch_failures() {
-        let sink = ClickHouseHttpSink::new("relative-url").expect("construct clickhouse sink");
+        let sink = ClickHouseHttpSink::new(
+            ClickHouseConfig {
+                url: "relative-url".to_owned(),
+                retry_attempts: 1,
+                ..ClickHouseConfig::default()
+            },
+            Arc::new(ClickHouseMetrics::default()),
+        )
+        .expect("construct clickhouse sink");
 
         let err = sink
             .flush_event_batch(vec![decoded_event(1, 7)])

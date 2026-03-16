@@ -45,9 +45,10 @@ use std::env;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{
-    ClickHouseBatchSink, ClickHouseHttpSink, EventStore, InMemoryStorage, MarketStatsSnapshot,
-    NoopClickHouseSink, StorageTryEnqueueError, StorageWriteHandle, StorageWriteOp,
-    StorageWriterConfig, TxFullRecord, spawn_single_writer,
+    ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
+    ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
+    InMemoryStorage, MarketStatsSnapshot, NoopClickHouseSink, StorageTryEnqueueError,
+    StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
 use stream_broadcast::{DashboardStreamBroadcastEvent, DashboardStreamBroadcaster};
 use tokio::time::MissedTickBehavior;
@@ -129,6 +130,7 @@ pub struct AppState {
     pub live_rpc_searcher_metrics_provider: LiveRpcSearcherMetricsProvider,
     pub live_rpc_simulation_metrics_provider: LiveRpcSimulationMetricsProvider,
     pub replay_runtime_metrics_provider: ReplayRuntimeMetricsProvider,
+    pub clickhouse_metrics_provider: ClickHouseMetricsProvider,
     pub live_rpc_simulation_status_provider: LiveRpcSimulationStatusProvider,
     pub scheduler_snapshot_provider: SchedulerSnapshotProvider,
     pub scheduler_metrics_provider: SchedulerMetricsProvider,
@@ -201,6 +203,7 @@ pub struct RuntimeBootstrap {
     pub writer: StorageWriteHandle,
     pub scheduler: SchedulerHandle,
     pub live_rpc_config: LiveRpcConfig,
+    pub clickhouse_metrics: Arc<ClickHouseMetrics>,
     /// When true, the caller should rebuild the scheduler from the RPC pending pool
     /// before relying on live ingest to converge pending state.
     pub rebuild_scheduler_from_rpc: bool,
@@ -1322,6 +1325,7 @@ pub fn app_state_from_runtime_bootstrap(
         bootstrap.storage.clone(),
         runtime_views,
         replay_runtime_metrics_provider(bootstrap.replay_runtime_metrics_cache.clone()),
+        clickhouse_metrics_provider(bootstrap.clickhouse_metrics.clone()),
     )
 }
 
@@ -1329,6 +1333,7 @@ fn build_app_state(
     storage: Arc<RwLock<InMemoryStorage>>,
     runtime_views: RuntimeCoreViewProviders,
     replay_runtime_metrics_provider: Arc<dyn Fn() -> ReplayRuntimeMetricsSnapshot + Send + Sync>,
+    clickhouse_metrics_provider: ClickHouseMetricsProvider,
 ) -> AppState {
     let propagation = vec![
         PropagationEdge {
@@ -1367,11 +1372,55 @@ fn build_app_state(
         live_rpc_searcher_metrics_provider: runtime_views.live_rpc_searcher_metrics_provider,
         live_rpc_simulation_metrics_provider: runtime_views.live_rpc_simulation_metrics_provider,
         replay_runtime_metrics_provider,
+        clickhouse_metrics_provider,
         live_rpc_simulation_status_provider: runtime_views.live_rpc_simulation_status_provider,
         scheduler_snapshot_provider: runtime_views.scheduler_snapshot_provider,
         scheduler_metrics_provider: runtime_views.scheduler_metrics_provider,
         builder_snapshot_provider: runtime_views.builder_snapshot_provider,
         builder_metrics_provider: runtime_views.builder_metrics_provider,
+    }
+}
+
+fn clickhouse_metrics_provider(
+    metrics: Arc<ClickHouseMetrics>,
+) -> Arc<dyn Fn() -> ClickHouseMetricsSnapshot + Send + Sync> {
+    Arc::new(move || metrics.snapshot())
+}
+
+fn run_on_hydration_thread<F>(run: F) -> u64
+where
+    F: FnOnce() -> u64 + Send + 'static,
+{
+    match std::thread::spawn(run).join() {
+        Ok(result) => result,
+        Err(payload) => {
+            let panic_message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic payload");
+            tracing::warn!(
+                panic = %panic_message,
+                "hydration thread panicked; continuing without restored ClickHouse state"
+            );
+            0
+        }
+    }
+}
+
+fn run_hydration_sync(service: HydrationService, storage: Arc<RwLock<InMemoryStorage>>) -> u64 {
+    let run = move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build hydration runtime")
+            .block_on(service.run(storage))
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        run_on_hydration_thread(run)
+    } else {
+        run()
     }
 }
 
@@ -1437,15 +1486,37 @@ fn runtime_bootstrap_from_storage_and_rehydration_impl(
     storage: Arc<RwLock<InMemoryStorage>>,
     rehydration: SchedulerRehydrationConfig,
 ) -> RuntimeBootstrap {
-    let sink: Arc<dyn ClickHouseBatchSink> = match ClickHouseHttpSink::from_env() {
-        Ok(Some(sink)) => Arc::new(sink),
-        Ok(None) => Arc::new(NoopClickHouseSink),
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to initialize clickhouse sink, falling back to noop sink");
-            Arc::new(NoopClickHouseSink)
+    let clickhouse_config = ClickHouseConfig::from_env();
+    let clickhouse_metrics = Arc::new(ClickHouseMetrics::default());
+    let sink: Arc<dyn ClickHouseBatchSink> = if clickhouse_config.enabled {
+        match ClickHouseHttpSink::new(clickhouse_config.clone(), clickhouse_metrics.clone()) {
+            Ok(sink) => Arc::new(sink),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to initialize clickhouse sink, falling back to noop sink");
+                Arc::new(NoopClickHouseSink)
+            }
         }
+    } else {
+        Arc::new(NoopClickHouseSink)
     };
-    let writer = spawn_single_writer(storage.clone(), sink, StorageWriterConfig::default());
+    let hydrated_seq_id = if clickhouse_config.enabled {
+        run_hydration_sync(
+            HydrationService::new(&clickhouse_config, clickhouse_metrics.clone()),
+            storage.clone(),
+        )
+    } else {
+        0
+    };
+    let writer = spawn_single_writer(
+        storage.clone(),
+        sink,
+        StorageWriterConfig {
+            flush_batch_size: clickhouse_config.batch_size,
+            flush_interval_ms: clickhouse_config.flush_interval_ms,
+            initial_seq_id: hydrated_seq_id,
+            ..StorageWriterConfig::default()
+        },
+    );
     let rehydration_plan = storage
         .read()
         .scheduler_rehydration_plan(rehydration.snapshot_max_finality_age_ms);
@@ -1490,6 +1561,7 @@ fn runtime_bootstrap_from_storage_and_rehydration_impl(
         writer,
         scheduler,
         live_rpc_config,
+        clickhouse_metrics,
         rebuild_scheduler_from_rpc,
         scheduler_snapshot_interval_ms: rehydration.snapshot_interval_ms,
         scheduler_snapshot_writer_abort: Arc::new(OnceLock::new()),
@@ -2348,6 +2420,7 @@ fn render_prometheus_metrics(state: &AppState) -> String {
     let builder_metrics = (state.builder_metrics_provider)();
     let searcher_metrics = (state.live_rpc_searcher_metrics_provider)();
     let replay_metrics = (state.replay_runtime_metrics_provider)();
+    let clickhouse_metrics = (state.clickhouse_metrics_provider)();
     let sim_metrics = (state.live_rpc_simulation_metrics_provider)();
     let relay = state.relay_dry_run_status.read().clone();
 
@@ -2509,6 +2582,16 @@ mempulse_relay_success_rate {relay_success_rate:.6}
 mempulse_relay_bundle_included_total {relay_accepted}
 # TYPE mempulse_relay_bundle_filtered_total counter
 mempulse_relay_bundle_filtered_total{{reason=\"dry_run_failed\"}} {relay_failed}
+# TYPE mempulse_clickhouse_batch_drop_total counter
+mempulse_clickhouse_batch_drop_total {ch_batch_drop}
+# TYPE mempulse_clickhouse_batch_insert_total counter
+mempulse_clickhouse_batch_insert_total {ch_batch_insert}
+# TYPE mempulse_clickhouse_last_batch_duration_ms gauge
+mempulse_clickhouse_last_batch_duration_ms {ch_last_batch_ms}
+# TYPE mempulse_clickhouse_hydration_events_total counter
+mempulse_clickhouse_hydration_events_total {ch_hydration_events}
+# TYPE mempulse_clickhouse_hydration_duration_ms gauge
+mempulse_clickhouse_hydration_duration_ms {ch_hydration_ms}
 ",
         ingest_queue_depth = snapshot.queue_depth_current,
         ingest_queue_capacity = snapshot.queue_depth_capacity,
@@ -2586,6 +2669,11 @@ mempulse_relay_bundle_filtered_total{{reason=\"dry_run_failed\"}} {relay_failed}
         sim_drop_stale = sim_metrics.stale_drop_total,
         relay_accepted = relay.total_accepted,
         relay_failed = relay.total_failed,
+        ch_batch_drop = clickhouse_metrics.batch_drop_total,
+        ch_batch_insert = clickhouse_metrics.batch_insert_total,
+        ch_last_batch_ms = clickhouse_metrics.last_batch_duration_ms,
+        ch_hydration_events = clickhouse_metrics.hydration_events_total,
+        ch_hydration_ms = clickhouse_metrics.hydration_duration_ms,
     )
 }
 
@@ -3383,6 +3471,7 @@ mod tests {
             live_rpc_searcher_metrics_provider,
             live_rpc_simulation_metrics_provider,
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider,
             scheduler_snapshot_provider,
             scheduler_metrics_provider,
@@ -3426,6 +3515,7 @@ mod tests {
             live_rpc_searcher_metrics_provider,
             live_rpc_simulation_metrics_provider,
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider,
             scheduler_snapshot_provider,
             scheduler_metrics_provider,
@@ -3493,6 +3583,7 @@ mod tests {
             live_rpc_searcher_metrics_provider,
             live_rpc_simulation_metrics_provider,
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider,
             scheduler_snapshot_provider,
             scheduler_metrics_provider,
@@ -3532,6 +3623,7 @@ mod tests {
             live_rpc_searcher_metrics_provider,
             live_rpc_simulation_metrics_provider,
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider,
             scheduler_snapshot_provider: Arc::new(SchedulerSnapshot::default),
             scheduler_metrics_provider: Arc::new(SchedulerMetrics::default),
@@ -3769,6 +3861,7 @@ mod tests {
                 LiveRpcSimulationMetricsSnapshot::default,
             ),
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider: Arc::new(|_| None),
             scheduler_snapshot_provider: Arc::new(SchedulerSnapshot::default),
             scheduler_metrics_provider: Arc::new(SchedulerMetrics::default),
@@ -4596,6 +4689,7 @@ mod tests {
             live_rpc_searcher_metrics_provider: providers.live_rpc_searcher_metrics_provider,
             live_rpc_simulation_metrics_provider: providers.live_rpc_simulation_metrics_provider,
             replay_runtime_metrics_provider: Arc::new(ReplayRuntimeMetricsSnapshot::default),
+            clickhouse_metrics_provider: Arc::new(ClickHouseMetricsSnapshot::default),
             live_rpc_simulation_status_provider: providers.live_rpc_simulation_status_provider,
             scheduler_snapshot_provider: providers.scheduler_snapshot_provider,
             scheduler_metrics_provider: providers.scheduler_metrics_provider,
@@ -4704,6 +4798,14 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].nonce, 3);
         assert_eq!(recent[1].nonce, 2);
+    }
+
+    #[test]
+    fn run_on_hydration_thread_returns_zero_when_worker_panics() {
+        assert_eq!(
+            run_on_hydration_thread(|| -> u64 { panic!("hydration panic") }),
+            0
+        );
     }
 
     #[test]

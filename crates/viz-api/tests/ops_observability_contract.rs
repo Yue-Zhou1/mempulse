@@ -176,3 +176,21 @@ async fn grafana_dashboard_queries_use_exported_prefixed_metrics() {
         }
     }
 }
+
+#[tokio::test]
+async fn clickhouse_metrics_are_exported_by_prometheus_endpoint() {
+    let exported = current_exported_metrics().await;
+
+    for metric in [
+        "mempulse_clickhouse_batch_drop_total",
+        "mempulse_clickhouse_batch_insert_total",
+        "mempulse_clickhouse_last_batch_duration_ms",
+        "mempulse_clickhouse_hydration_events_total",
+        "mempulse_clickhouse_hydration_duration_ms",
+    ] {
+        assert!(
+            exported.contains(metric),
+            "/metrics should export `{metric}`"
+        );
+    }
+}
