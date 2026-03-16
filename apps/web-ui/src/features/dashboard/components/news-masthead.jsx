@@ -8,6 +8,24 @@ import {
 } from '../domain/style-mode.js';
 import { cn } from '../../../shared/lib/utils.js';
 
+const DEFAULT_GRAFANA_URL = 'http://127.0.0.1:3001';
+
+function resolveGrafanaUrl() {
+  const envValue =
+    typeof import.meta.env.VITE_GRAFANA_URL === 'string'
+      ? import.meta.env.VITE_GRAFANA_URL.trim()
+      : '';
+  if (envValue) {
+    return envValue;
+  }
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    return `${window.location.protocol}//${window.location.hostname}:3001`;
+  }
+  return DEFAULT_GRAFANA_URL;
+}
+
+const grafanaUrl = resolveGrafanaUrl();
+
 function NewsMastheadImpl({ model, actions }) {
   const {
     editionDate,
@@ -84,6 +102,15 @@ function NewsMastheadImpl({ model, actions }) {
                 </li>
               ))}
             </ul>
+            <a
+              href={grafanaUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="news-tab news-mono px-3 py-1.5 text-[11px] font-bold uppercase tracking-[0.14em] transition-colors"
+              aria-label="Open Grafana in a new tab"
+            >
+              Grafana
+            </a>
             <div className="news-style-switch" onClick={onStyleModeClick}>
               <span className="news-style-switch-label news-mono">Style</span>
               <div className="news-style-switch-list" role="group" aria-label="Dashboard style mode">

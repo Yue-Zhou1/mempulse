@@ -1,4 +1,5 @@
 {
+  "id": null,
   "title": "MEV V2 Overview",
   "schemaVersion": 39,
   "version": 1,
@@ -12,9 +13,13 @@
       "id": 1,
       "title": "Ingest Lag (ms)",
       "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "targets": [
         {
-          "expr": "ingest_lag_ms",
+          "expr": "mempulse_ingest_lag_ms",
           "refId": "A"
         }
       ],
@@ -29,9 +34,13 @@
       "id": 2,
       "title": "Queue Saturation (%)",
       "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "targets": [
         {
-          "expr": "(queue_depth_current / queue_depth_capacity) * 100",
+          "expr": "(mempulse_ingest_queue_depth / mempulse_ingest_queue_capacity) * 100",
           "refId": "A"
         }
       ],
@@ -46,9 +55,13 @@
       "id": 3,
       "title": "Decode Failure Rate (%)",
       "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "targets": [
         {
-          "expr": "(tx_decode_fail_total / tx_decode_total) * 100",
+          "expr": "(mempulse_ingest_decode_fail_total / mempulse_ingest_decode_total) * 100",
           "refId": "A"
         }
       ],
@@ -63,9 +76,13 @@
       "id": 4,
       "title": "Coverage Ratio",
       "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
       "targets": [
         {
-          "expr": "tx_per_sec_current / tx_per_sec_baseline",
+          "expr": "mempulse_ingest_tx_per_sec_current / mempulse_ingest_tx_per_sec_baseline",
           "refId": "A"
         }
       ],

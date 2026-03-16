@@ -47,7 +47,7 @@ groups:
           description: replay lag exceeded 1000 events for at least 3 minutes.
 
       - alert: ReplayReorgDepthHigh
-        expr: mempulse_replay_reorg_depth > 3
+        expr: mempulse_replay_tail_reorged_tx_total > 3
         for: 1m
         labels:
           severity: warning

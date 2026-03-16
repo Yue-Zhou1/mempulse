@@ -23,7 +23,7 @@ async fn append_event_sequence_is_assigned_by_storage_writer() {
             queue_capacity: 8,
             flush_batch_size: 1,
             flush_interval_ms: 5,
-            wal_path: None,
+            initial_seq_id: 0,
         },
     );
 
