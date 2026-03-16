@@ -10,4 +10,6 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets:
-          - localhost:3000
+          - host.docker.internal:3000
+          # demo_v2.sh default API port (DEMO_V2_API_PORT).
+          - host.docker.internal:3100

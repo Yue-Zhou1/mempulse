@@ -121,6 +121,7 @@ mempulse/
 │   └── bench/           Perf harnesses for tx pipeline, scheduler, simulation, and storage
 ├── configs/             Chain configuration (chain_config.json)
 ├── docker/              Dockerfile and ClickHouse setup
+├── ops/                 Prometheus/Grafana compose, alerts, dashboards, provisioning
 ├── docs/                Architecture docs, demo guides, implementation plans, perf baselines
 └── scripts/             Demo, verification, and perf regression scripts
 ```
@@ -166,6 +167,30 @@ Run the backend only:
 ```bash
 cargo run -p viz-api --bin viz-api
 ```
+
+### Local Prometheus + Grafana
+
+Run the monitoring stack:
+
+```bash
+bash scripts/monitoring_stack.sh start
+```
+
+Open:
+
+- Grafana: `http://127.0.0.1:3001` (default login `admin` / `admin`, override password with `GF_ADMIN_PASSWORD`)
+- Prometheus (private loopback-only): `http://127.0.0.1:9090`
+
+Common commands:
+
+```bash
+bash scripts/monitoring_stack.sh status
+bash scripts/monitoring_stack.sh logs grafana
+bash scripts/monitoring_stack.sh stop
+```
+
+The Grafana dashboard is provisioned from `ops/grafana/dashboards/v2_overview.json` and uses the Prometheus datasource automatically.
+Keep `VIZ_API_BIND` on a non-loopback interface (default `0.0.0.0:3000`) so Prometheus in Docker can scrape the API.
 
 ## Verification and CI
 

@@ -33,7 +33,7 @@ This runbook covers ingest/decoding/coverage incidents surfaced by the V2 alert 
    - temporarily switch to `rpc` mode if `hybrid`/`p2p` is unstable.
    - lower worker fan-in or drop low-value tx categories.
 3. Validate queue recovery:
-   - `queue_depth_current / queue_depth_capacity` below 0.7 for 10 minutes.
+   - `mempulse_ingest_queue_depth / mempulse_ingest_queue_capacity` below 0.7 for 10 minutes.
 
 ### Ingest Lag
 
