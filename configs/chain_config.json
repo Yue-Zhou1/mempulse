@@ -60,5 +60,28 @@
         }
       ]
     }
+  ],
+  "orderflow_sources": [
+    {
+      "name": "public-mempool",
+      "kind": "public_mempool"
+    },
+    {
+      "name": "private-relay",
+      "kind": "private_relay",
+      "preferred_builder": "builder-a"
+    }
+  ],
+  "builder_targets": [
+    {
+      "name": "builder-a",
+      "success_rate": 0.99,
+      "median_latency_ms": 50
+    },
+    {
+      "name": "builder-b",
+      "success_rate": 0.97,
+      "median_latency_ms": 35
+    }
   ]
 }

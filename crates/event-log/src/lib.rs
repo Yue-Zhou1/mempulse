@@ -85,6 +85,11 @@ pub enum EventPayload {
     SimCompleted(SimCompleted),
     AssemblyDecisionApplied(AssemblyDecisionApplied),
     BundleSubmitted(BundleSubmitted),
+    ExecutionIntentCreated(ExecutionIntentCreated),
+    ExecutionBlockedByRisk(ExecutionBlockedByRisk),
+    ExecutionSubmitted(ExecutionSubmitted),
+    NonceReserved(NonceReserved),
+    InclusionObserved(InclusionObserved),
     TxReplaced(TxReplaced),
     TxDropped(TxDropped),
     TxConfirmedProvisional(TxConfirmed),
@@ -107,6 +112,11 @@ impl EventPayload {
             EventPayload::SimCompleted(e) => e.hash,
             EventPayload::AssemblyDecisionApplied(e) => e.tx_hash,
             EventPayload::BundleSubmitted(e) => e.hash,
+            EventPayload::ExecutionIntentCreated(e) => e.hash,
+            EventPayload::ExecutionBlockedByRisk(e) => e.hash,
+            EventPayload::ExecutionSubmitted(e) => e.hash,
+            EventPayload::NonceReserved(e) => e.hash,
+            EventPayload::InclusionObserved(e) => e.hash,
             EventPayload::TxReplaced(e) => e.hash,
             EventPayload::TxDropped(e) => e.hash,
             EventPayload::TxConfirmedProvisional(e) => e.hash,
@@ -269,6 +279,47 @@ pub struct BundleSubmitted {
     pub feature_engine_version: String,
     pub scorer_version: String,
     pub strategy_version: String,
+}
+
+/// Execution intent emitted when runtime prepares a submission in shadow/live mode.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionIntentCreated {
+    pub hash: TxHash,
+    pub mode: String,
+    pub block_number: u64,
+}
+
+/// Risk-engine denial record for a prepared execution intent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionBlockedByRisk {
+    pub hash: TxHash,
+    pub reason: String,
+    pub block_number: u64,
+}
+
+/// Execution submission record for a relayed transaction or bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionSubmitted {
+    pub hash: TxHash,
+    pub relay: String,
+    pub submission_id: String,
+}
+
+/// Reserved nonce record emitted when the executor reserves a live nonce.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NonceReserved {
+    pub hash: TxHash,
+    pub wallet: Address,
+    pub nonce: u64,
+}
+
+/// Inclusion status update for a previously submitted transaction or bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InclusionObserved {
+    pub hash: TxHash,
+    pub status: String,
+    #[serde(default)]
+    pub block_number: Option<u64>,
 }
 
 /// Replacement relation between two transaction hashes.

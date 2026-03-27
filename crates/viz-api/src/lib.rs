@@ -6,7 +6,7 @@ pub mod auth;
 pub mod live_rpc;
 pub mod stream_broadcast;
 
-use auth::{ApiAuthConfig, ApiRateLimiter};
+use auth::{ApiAuthConfig, ApiRateLimiter, ExecutionReadiness, execution_readiness_from_env};
 use auto_impl::auto_impl;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -47,8 +47,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{
     ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
     ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
-    InMemoryStorage, MarketStatsSnapshot, NoopClickHouseSink, StorageTryEnqueueError,
-    StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
+    InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink, PaperTradingReport,
+    ReconciliationReport, StorageTryEnqueueError, StorageWriteHandle, StorageWriteOp,
+    StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
 use stream_broadcast::{DashboardStreamBroadcastEvent, DashboardStreamBroadcaster};
 use tokio::time::MissedTickBehavior;
@@ -408,6 +409,15 @@ pub struct TransactionDetail {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Wallet execution health surfaced for operators.
+pub struct WalletHealthResponse {
+    pub address: String,
+    pub nonce: u64,
+    pub kill_switch: bool,
+    pub balance_wei: Option<u128>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Health-check response payload.
 pub struct HealthResponse {
     pub status: String,
@@ -628,6 +638,10 @@ pub trait VizDataProvider: Send + Sync {
     fn recent_transactions(&self, limit: usize) -> Vec<TransactionSummary>;
     fn transaction_details(&self, limit: usize) -> Vec<TransactionDetail>;
     fn transaction_detail_by_hash(&self, hash: &str) -> Option<TransactionDetail>;
+    fn latest_inclusion_state(&self) -> Option<InclusionState>;
+    fn wallet_health(&self) -> Vec<WalletHealthResponse>;
+    fn paper_trading_report(&self) -> PaperTradingReport;
+    fn reconciliation_report(&self) -> ReconciliationReport;
     fn market_stats(&self) -> MarketStats;
     fn dashboard_cache_metrics(&self) -> DashboardCacheMetrics;
     #[must_use]
@@ -976,6 +990,32 @@ impl VizDataProvider for InMemoryVizProvider {
             .collect()
     }
 
+    fn latest_inclusion_state(&self) -> Option<InclusionState> {
+        self.storage.read().latest_inclusion_state().cloned()
+    }
+
+    fn wallet_health(&self) -> Vec<WalletHealthResponse> {
+        self.storage
+            .read()
+            .wallet_health_views()
+            .into_iter()
+            .map(|row| WalletHealthResponse {
+                address: format_bytes(&row.address),
+                nonce: row.next_nonce,
+                kill_switch: row.kill_switch_active,
+                balance_wei: row.balance_wei,
+            })
+            .collect()
+    }
+
+    fn paper_trading_report(&self) -> PaperTradingReport {
+        self.storage.read().paper_trading_report()
+    }
+
+    fn reconciliation_report(&self) -> ReconciliationReport {
+        self.storage.read().reconciliation_report()
+    }
+
     fn market_stats(&self) -> MarketStats {
         map_market_stats(self.storage.read().market_stats_snapshot())
     }
@@ -1236,6 +1276,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/builder/snapshot", get(builder_snapshot))
         .route("/builder/metrics", get(builder_metrics))
         .route("/relay/dry-run/status", get(relay_dry_run_status))
+        .route(
+            "/execution/inclusions/latest",
+            get(execution_inclusions_latest),
+        )
+        .route("/execution/wallets/health", get(execution_wallets_health))
+        .route(
+            "/execution/paper-trading/report",
+            get(execution_paper_trading_report),
+        )
+        .route(
+            "/execution/reconciliation/report",
+            get(execution_reconciliation_report),
+        )
+        .route("/execution/readiness", get(execution_readiness_contract))
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1705,6 +1759,11 @@ fn sanitize_scheduler_snapshot_for_rehydration(
             | EventPayload::SimCompleted(_)
             | EventPayload::AssemblyDecisionApplied(_)
             | EventPayload::BundleSubmitted(_)
+            | EventPayload::ExecutionIntentCreated(_)
+            | EventPayload::ExecutionBlockedByRisk(_)
+            | EventPayload::ExecutionSubmitted(_)
+            | EventPayload::NonceReserved(_)
+            | EventPayload::InclusionObserved(_)
             | EventPayload::TxReady(_)
             | EventPayload::TxBlocked(_) => {}
         }
@@ -1917,6 +1976,11 @@ fn event_payload_type(payload: &EventPayload) -> &str {
         EventPayload::SimCompleted(_) => "SimCompleted",
         EventPayload::AssemblyDecisionApplied(_) => "AssemblyDecisionApplied",
         EventPayload::BundleSubmitted(_) => "BundleSubmitted",
+        EventPayload::ExecutionIntentCreated(_) => "ExecutionIntentCreated",
+        EventPayload::ExecutionBlockedByRisk(_) => "ExecutionBlockedByRisk",
+        EventPayload::ExecutionSubmitted(_) => "ExecutionSubmitted",
+        EventPayload::NonceReserved(_) => "NonceReserved",
+        EventPayload::InclusionObserved(_) => "InclusionObserved",
         EventPayload::TxReplaced(_) => "TxReplaced",
         EventPayload::TxDropped(_) => "TxDropped",
         EventPayload::TxConfirmedProvisional(_) => "TxConfirmedProvisional",
@@ -2214,6 +2278,37 @@ async fn opportunities(
     Json(filtered_opportunities(&state, &query))
 }
 
+async fn execution_inclusions_latest(State(state): State<AppState>) -> Json<InclusionState> {
+    Json(
+        state
+            .provider
+            .latest_inclusion_state()
+            .unwrap_or(InclusionState {
+                status: "unknown".to_owned(),
+            }),
+    )
+}
+
+async fn execution_wallets_health(
+    State(state): State<AppState>,
+) -> Json<Vec<WalletHealthResponse>> {
+    Json(state.provider.wallet_health())
+}
+
+async fn execution_paper_trading_report(State(state): State<AppState>) -> Json<PaperTradingReport> {
+    Json(state.provider.paper_trading_report())
+}
+
+async fn execution_reconciliation_report(
+    State(state): State<AppState>,
+) -> Json<ReconciliationReport> {
+    Json(state.provider.reconciliation_report())
+}
+
+async fn execution_readiness_contract() -> Json<ExecutionReadiness> {
+    Json(execution_readiness_from_env())
+}
+
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
     let limit = query.limit.unwrap_or(100).clamp(1, 5_000);
     let min_score = query.min_score.unwrap_or(0);
@@ -2415,6 +2510,8 @@ async fn sim_by_id(
 fn render_prometheus_metrics(state: &AppState) -> String {
     let snapshot = state.provider.metric_snapshot();
     let dashboard_cache_metrics = state.provider.dashboard_cache_metrics();
+    let inclusion_state = state.provider.latest_inclusion_state();
+    let wallet_health = state.provider.wallet_health();
     let drop_metrics = (state.live_rpc_drop_metrics_provider)();
     let scheduler_metrics = (state.scheduler_metrics_provider)();
     let builder_metrics = (state.builder_metrics_provider)();
@@ -2429,6 +2526,12 @@ fn render_prometheus_metrics(state: &AppState) -> String {
     } else {
         relay.total_accepted as f64 / relay.total_submissions as f64
     };
+    let execution_pending_stuck_total = inclusion_state
+        .as_ref()
+        .map(|state| u64::from(state.status.eq_ignore_ascii_case("pending")))
+        .unwrap_or(0);
+    let execution_kill_switch_active = u64::from(wallet_health.iter().any(|row| row.kill_switch));
+    let execution_relay_failure_total = relay.total_failed;
     let avg_build_ms = if dashboard_cache_metrics.refresh_total == 0 {
         0.0
     } else {
@@ -2582,6 +2685,12 @@ mempulse_relay_success_rate {relay_success_rate:.6}
 mempulse_relay_bundle_included_total {relay_accepted}
 # TYPE mempulse_relay_bundle_filtered_total counter
 mempulse_relay_bundle_filtered_total{{reason=\"dry_run_failed\"}} {relay_failed}
+# TYPE mempulse_execution_pending_stuck_total gauge
+mempulse_execution_pending_stuck_total {execution_pending_stuck_total}
+# TYPE mempulse_execution_relay_failure_total counter
+mempulse_execution_relay_failure_total {execution_relay_failure_total}
+# TYPE mempulse_execution_kill_switch_active gauge
+mempulse_execution_kill_switch_active {execution_kill_switch_active}
 # TYPE mempulse_clickhouse_batch_drop_total counter
 mempulse_clickhouse_batch_drop_total {ch_batch_drop}
 # TYPE mempulse_clickhouse_batch_insert_total counter
@@ -2669,6 +2778,9 @@ mempulse_clickhouse_hydration_duration_ms {ch_hydration_ms}
         sim_drop_stale = sim_metrics.stale_drop_total,
         relay_accepted = relay.total_accepted,
         relay_failed = relay.total_failed,
+        execution_pending_stuck_total = execution_pending_stuck_total,
+        execution_relay_failure_total = execution_relay_failure_total,
+        execution_kill_switch_active = execution_kill_switch_active,
         ch_batch_drop = clickhouse_metrics.batch_drop_total,
         ch_batch_insert = clickhouse_metrics.batch_insert_total,
         ch_last_batch_ms = clickhouse_metrics.last_batch_duration_ms,
@@ -3398,6 +3510,36 @@ mod tests {
             self.transaction_details(100)
                 .into_iter()
                 .find(|row| row.hash == hash)
+        }
+
+        fn latest_inclusion_state(&self) -> Option<InclusionState> {
+            Some(InclusionState {
+                status: "included".to_owned(),
+            })
+        }
+
+        fn wallet_health(&self) -> Vec<WalletHealthResponse> {
+            vec![WalletHealthResponse {
+                address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                nonce: 7,
+                kill_switch: false,
+                balance_wei: Some(1_000_000_000_000_000_000),
+            }]
+        }
+
+        fn paper_trading_report(&self) -> PaperTradingReport {
+            PaperTradingReport {
+                predicted_value_wei: 1_500,
+                realized_value_wei: 1_200,
+            }
+        }
+
+        fn reconciliation_report(&self) -> ReconciliationReport {
+            ReconciliationReport {
+                realized_pnl_wei: 1_200,
+                gas_spent_wei: 21_000,
+                inventory_delta_wei: 1,
+            }
         }
 
         fn market_stats(&self) -> MarketStats {

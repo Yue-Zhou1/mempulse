@@ -177,7 +177,7 @@ fn base_mev_score(protocol: &'static str, category: &'static str) -> u16 {
     };
     if matches!(
         protocol,
-        "uniswap-v2" | "uniswap-v3" | "uniswap-universal" | "1inch"
+        "uniswap-v2" | "uniswap-v3" | "uniswap-universal" | "1inch" | "curve" | "balancer"
     ) {
         score = score.saturating_add(12);
     }

@@ -5,7 +5,6 @@
 mod mempool_state;
 
 use common::TxHash;
-#[cfg(test)]
 use event_log::EventPayload;
 use event_log::{EventEnvelope, sort_deterministic};
 use serde::{Deserialize, Serialize};
@@ -83,6 +82,98 @@ pub struct ReplayDiffSummary {
     pub to_checkpoint_hash: [u8; 32],
     pub added_pending: Vec<TxHash>,
     pub removed_pending: Vec<TxHash>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Summary emitted by captured-window evaluation runs.
+pub struct CapturedWindowBacktestReport {
+    pub window_events: usize,
+    pub realized_outcomes: usize,
+    pub simulation_parity_ratio: f64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Minimal execution state snapshot rebuilt from persisted crash journals.
+pub struct RecoveredExecutionState {
+    pub pending_submission_count: usize,
+}
+
+/// Rebuilds pending execution submission count from execution journal events.
+pub fn recover_execution_state(
+    events: impl IntoIterator<Item = EventEnvelope>,
+) -> std::result::Result<RecoveredExecutionState, ReplayError> {
+    let mut pending_hashes = BTreeSet::new();
+
+    for event in events {
+        match event.payload {
+            EventPayload::ExecutionSubmitted(submitted) => {
+                pending_hashes.insert(submitted.hash);
+            }
+            EventPayload::InclusionObserved(observed) => {
+                if !observed.status.eq_ignore_ascii_case("pending") {
+                    pending_hashes.remove(&observed.hash);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(RecoveredExecutionState {
+        pending_submission_count: pending_hashes.len(),
+    })
+}
+
+/// Runs deterministic captured-window evaluation and returns a compact summary report.
+pub fn run_captured_window_backtest(
+    events: &[EventEnvelope],
+) -> std::result::Result<CapturedWindowBacktestReport, ReplayError> {
+    if events.is_empty() {
+        return Ok(CapturedWindowBacktestReport {
+            window_events: 0,
+            realized_outcomes: 0,
+            simulation_parity_ratio: 1.0,
+        });
+    }
+
+    let realized_outcomes = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.payload,
+                EventPayload::TxConfirmedFinal(_)
+                    | EventPayload::TxConfirmedProvisional(_)
+                    | EventPayload::TxDropped(_)
+                    | EventPayload::TxReplaced(_)
+            )
+        })
+        .count();
+    let deterministic = replay_frames(events, ReplayMode::DeterministicEventReplay, 1);
+    let snapshot = replay_frames(events, ReplayMode::SnapshotReplay, 1);
+    let deterministic_pending = deterministic
+        .last()
+        .map(|frame| frame.pending.len())
+        .unwrap_or(0);
+    let snapshot_pending = snapshot
+        .last()
+        .map(|frame| frame.pending.len())
+        .unwrap_or(0);
+    let simulation_parity_ratio = if deterministic_pending == snapshot_pending {
+        1.0
+    } else {
+        let max_pending = deterministic_pending.max(snapshot_pending);
+        if max_pending == 0 {
+            1.0
+        } else {
+            1.0 - ((deterministic_pending as f64 - snapshot_pending as f64).abs()
+                / max_pending as f64)
+        }
+    };
+
+    Ok(CapturedWindowBacktestReport {
+        window_events: events.len(),
+        realized_outcomes,
+        simulation_parity_ratio,
+    })
 }
 
 /// Replays an event stream into frames using the requested mode and stride.

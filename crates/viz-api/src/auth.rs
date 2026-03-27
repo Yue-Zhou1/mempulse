@@ -1,5 +1,6 @@
 //! API key and rate-limiting helpers for the HTTP server.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -112,4 +113,41 @@ fn parse_env_bool(raw: &str) -> bool {
         raw.to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Environment and signer readiness contract for protected execution routes.
+pub struct ExecutionReadiness {
+    pub environment: String,
+    pub signer_mode: String,
+    pub protected_execution_routes_ready: bool,
+}
+
+/// Builds readiness state from environment variables used by execution governance.
+pub fn execution_readiness_from_env() -> ExecutionReadiness {
+    let environment = std::env::var("VIZ_API_ENVIRONMENT")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "dev".to_owned());
+    let signer_mode = std::env::var("VIZ_API_SIGNER_MODE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "local".to_owned());
+
+    ExecutionReadiness {
+        protected_execution_routes_ready: protected_execution_routes_allowed(
+            &environment,
+            &signer_mode,
+        ),
+        environment,
+        signer_mode,
+    }
+}
+
+/// Returns whether protected execution routes may be promoted under current mode.
+pub fn protected_execution_routes_allowed(environment: &str, signer_mode: &str) -> bool {
+    matches!(environment, "shadow" | "canary")
+        && !matches!(signer_mode, "local" | "raw-private-key" | "private-key")
 }

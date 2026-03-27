@@ -27,3 +27,8 @@ impl ScoreBreakdown {
             .saturating_add(self.strategy_bonus)
     }
 }
+
+/// Computes transaction gas cost in wei with saturation safety.
+pub fn gas_cost_wei(gas_limit: u64, gas_price_wei: u128) -> u128 {
+    (gas_limit as u128).saturating_mul(gas_price_wei)
+}

@@ -23,6 +23,19 @@
       "addresses": [
         "0x1111111254eeb25477b68fb85ed929f73a960582"
       ]
+    },
+    {
+      "name": "curve",
+      "addresses": [
+        "0x99a58482bd75cbab83b27ec03ca68ff489b5788f",
+        "0x99a584827bfc8ac333ec4cf1b5c99a0c3580f8a9"
+      ]
+    },
+    {
+      "name": "balancer",
+      "addresses": [
+        "0xba12222222228d8ba445958a75a0704d566bf2c8"
+      ]
     }
   ],
   "selector_protocols": [

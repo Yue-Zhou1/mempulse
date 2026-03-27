@@ -4,7 +4,7 @@
 
 pub mod live_rpc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use builder::{AssemblyEngine, AssemblyMetrics, AssemblySnapshot};
 use common::Address;
 use parking_lot::RwLock;
@@ -160,6 +160,13 @@ pub struct RuntimeCoreStartArgs {
     pub config: RuntimeCoreConfig,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Canonical head context shared between scheduler, builder, and simulation entrypoints.
+pub struct BlockContext {
+    pub block_number: u64,
+    pub parent_hash: Option<[u8; 32]>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CachedAccountSeed {
     seed: AccountSeed,
@@ -182,6 +189,7 @@ pub struct RuntimeCore {
     simulation_metrics: Arc<RwLock<LiveRpcSimulationMetricsSnapshot>>,
     simulation_status: Arc<RwLock<SimulationStatusStore>>,
     chain_status: Arc<RwLock<BTreeMap<String, LiveRpcChainStatus>>>,
+    block_context: Arc<RwLock<BlockContext>>,
     simulation_cache: Arc<RwLock<RemoteStateCache>>,
     simulation_http_client: reqwest::Client,
     live_rpc_feed_start_count: AtomicU64,
@@ -211,6 +219,7 @@ impl RuntimeCore {
                 )),
                 simulation_status: Arc::new(RwLock::new(SimulationStatusStore::default())),
                 chain_status: Arc::new(RwLock::new(BTreeMap::new())),
+                block_context: Arc::new(RwLock::new(BlockContext::default())),
                 simulation_cache: Arc::new(RwLock::new(RemoteStateCache::default())),
                 simulation_http_client: reqwest::Client::new(),
                 live_rpc_feed_start_count: AtomicU64::new(0),
@@ -254,6 +263,11 @@ impl RuntimeCoreHandle {
     /// Returns the current builder candidate snapshot.
     pub fn builder_snapshot(&self) -> AssemblySnapshot {
         self.inner.builder_engine.read().snapshot()
+    }
+
+    /// Returns the latest canonical head context observed by runtime-core.
+    pub fn current_block_context(&self) -> BlockContext {
+        self.inner.block_context.read().clone()
     }
 
     /// Returns builder metrics.
@@ -560,6 +574,25 @@ impl RuntimeCoreHandle {
     pub fn with_builder_engine_mut<R>(&self, f: impl FnOnce(&mut AssemblyEngine) -> R) -> R {
         let mut guard = self.inner.builder_engine.write();
         f(&mut guard)
+    }
+
+    /// Updates canonical head context, advances scheduler generation, and clears stale builder state.
+    pub async fn observe_head(&self, block_number: u64, parent_hash: [u8; 32]) -> Result<()> {
+        self.scheduler()
+            .advance_head(block_number)
+            .await
+            .map_err(|error| {
+                anyhow!("failed to advance scheduler head to {block_number}: {error:?}")
+            })?;
+
+        {
+            let mut context = self.inner.block_context.write();
+            context.block_number = block_number;
+            context.parent_hash = Some(parent_hash);
+        }
+
+        self.with_builder_engine_mut(|engine| engine.clear_for_new_head(block_number));
+        Ok(())
     }
 
     /// Shuts down runtime-core owned resources.

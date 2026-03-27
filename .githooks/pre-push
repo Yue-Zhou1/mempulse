@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+echo "[pre-push] running Rust static checks"
+bash scripts/verify_static_checks.sh
+
+echo "[pre-push] PASS"

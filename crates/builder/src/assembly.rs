@@ -217,6 +217,22 @@ impl AssemblyEngine {
         self.metrics
     }
 
+    /// Drops stale candidates when runtime advances to a new canonical head.
+    pub fn clear_for_new_head(&mut self, block_number: u64) {
+        let has_stale = self
+            .candidates
+            .iter()
+            .any(|candidate| candidate.simulation.block_number != block_number);
+        if !has_stale {
+            return;
+        }
+
+        self.candidates.clear();
+        self.metrics.active_candidate_total = 0;
+        self.metrics.total_priority_score = 0;
+        self.metrics.total_gas_used = 0;
+    }
+
     /// Builds a relay-facing block template from the currently selected candidates.
     pub fn build_relay_template(&self, context: &RelayBuildContext) -> Option<BlockTemplate> {
         if self.candidates.is_empty() {

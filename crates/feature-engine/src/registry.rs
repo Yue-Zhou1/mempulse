@@ -70,7 +70,7 @@ impl ProtocolRegistry {
     /// selector as a fallback.
     pub fn classify(&self, to: Option<Address>, selector: Option<[u8; 4]>) -> &'static str {
         if let Some(address) = to
-            && let Some(protocol) = self.by_address.get(&address)
+            && let Some(protocol) = self.protocol_for_address(address)
         {
             return protocol;
         }
@@ -80,6 +80,11 @@ impl ProtocolRegistry {
             return protocol;
         }
         "unknown"
+    }
+
+    /// Returns a protocol name for an exact destination address match.
+    pub fn protocol_for_address(&self, address: Address) -> Option<&'static str> {
+        self.by_address.get(&address).copied()
     }
 }
 

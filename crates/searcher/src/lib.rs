@@ -3,8 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod profit_model;
 mod scoring;
 mod strategies;
+mod strategy_config;
 
 use common::{Address, TxHash};
 use event_log::TxDecoded;
@@ -13,9 +15,11 @@ use scoring::ScoreBreakdown;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+pub use profit_model::{ProfitEstimate, ProfitRankedCandidate, rank_with_profit_model};
 pub use scoring::ScoreBreakdown as OpportunityScoreBreakdown;
 pub use scoring::scorer_version;
 pub use strategies::{StrategyKind, strategy_version};
+pub use strategy_config::StrategyConfig;
 
 /// Searcher-facing transaction input with borrowed or owned calldata.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,12 +104,14 @@ pub fn rank_opportunity_batch(
     batch: &[SearcherInputTx<'_>],
     config: SearcherConfig,
 ) -> SearcherBatchResult {
+    let strategy_config = StrategyConfig::default();
     let mut candidates = Vec::new();
     let mut bundle_inputs = Vec::new();
 
     for input in batch {
         let featured = analyze_decoded_transaction(&input.decoded, input.calldata.as_ref());
-        let mut per_tx_candidates = strategies::rank_transaction(&featured, config.min_score);
+        let mut per_tx_candidates =
+            strategies::rank_transaction(&featured, config.min_score, &strategy_config);
         per_tx_candidates.sort_by(candidate_sort_key);
         if let Some(top_candidate) = per_tx_candidates.first().cloned() {
             bundle_inputs.push(BundleInput {
@@ -117,7 +123,7 @@ pub fn rank_opportunity_batch(
         candidates.extend(per_tx_candidates);
     }
 
-    let bundle_candidates = build_bundle_candidates(&bundle_inputs);
+    let bundle_candidates = build_bundle_candidates(&bundle_inputs, &strategy_config);
     let bundle_candidates_generated = bundle_candidates.len();
     candidates.extend(bundle_candidates);
 
@@ -143,7 +149,10 @@ struct BundleInput {
     candidate: OpportunityCandidate,
 }
 
-fn build_bundle_candidates(inputs: &[BundleInput]) -> Vec<OpportunityCandidate> {
+fn build_bundle_candidates(
+    inputs: &[BundleInput],
+    strategy_config: &StrategyConfig,
+) -> Vec<OpportunityCandidate> {
     let mut sorted = inputs.to_vec();
     sorted.sort_by(|left, right| {
         left.sender
@@ -188,7 +197,7 @@ fn build_bundle_candidates(inputs: &[BundleInput]) -> Vec<OpportunityCandidate> 
                 .breakdown
                 .strategy_bonus
                 .saturating_add(right.candidate.breakdown.strategy_bonus)
-                .saturating_add(400),
+                .saturating_add(strategy_config.strategy_bonus(StrategyKind::BundleCandidate)),
         };
         let score = breakdown.total();
         bundles.push(OpportunityCandidate {
@@ -215,7 +224,10 @@ fn build_bundle_candidates(inputs: &[BundleInput]) -> Vec<OpportunityCandidate> 
                     "member_scores={}+{}",
                     left.candidate.score, right.candidate.score
                 ),
-                "bundle bonus=400".to_owned(),
+                format!(
+                    "bundle bonus={}",
+                    strategy_config.strategy_bonus(StrategyKind::BundleCandidate)
+                ),
             ],
         });
     }

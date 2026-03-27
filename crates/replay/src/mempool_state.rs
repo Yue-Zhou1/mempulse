@@ -299,7 +299,12 @@ impl MempoolState {
             | EventPayload::OppDetected(_)
             | EventPayload::SimCompleted(_)
             | EventPayload::AssemblyDecisionApplied(_)
-            | EventPayload::BundleSubmitted(_) => Vec::new(),
+            | EventPayload::BundleSubmitted(_)
+            | EventPayload::ExecutionIntentCreated(_)
+            | EventPayload::ExecutionBlockedByRisk(_)
+            | EventPayload::ExecutionSubmitted(_)
+            | EventPayload::NonceReserved(_)
+            | EventPayload::InclusionObserved(_) => Vec::new(),
         }
     }
 
