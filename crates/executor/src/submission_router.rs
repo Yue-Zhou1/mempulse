@@ -1,5 +1,6 @@
 use crate::{
-    orderflow_sources::OrderflowSource, private_bundle::PrivateBundleTransport,
+    orderflow_sources::OrderflowSource,
+    private_bundle::PrivateBundleTransport,
     public_tx::PublicTxTransport,
     rebid_policy::{ExecutionState, RebidDecision, RebidPolicy},
 };
@@ -44,19 +45,10 @@ pub enum SubmissionError {
     Policy(String),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SubmissionRouter {
     public_tx: PublicTxTransport,
     private_bundle: PrivateBundleTransport,
-}
-
-impl Default for SubmissionRouter {
-    fn default() -> Self {
-        Self {
-            public_tx: PublicTxTransport::default(),
-            private_bundle: PrivateBundleTransport::default(),
-        }
-    }
 }
 
 impl SubmissionRouter {
@@ -95,9 +87,8 @@ impl SubmissionRouter {
         rebid_policy: &RebidPolicy,
         execution_state: ExecutionState,
     ) -> Result<RebidDecision, SubmissionError> {
-        rebid_policy
-            .evaluate(execution_state)
-            .await
-            .map_err(|err| SubmissionError::Policy(format!("rebid policy evaluation failed: {err:?}")))
+        rebid_policy.evaluate(execution_state).await.map_err(|err| {
+            SubmissionError::Policy(format!("rebid policy evaluation failed: {err:?}"))
+        })
     }
 }

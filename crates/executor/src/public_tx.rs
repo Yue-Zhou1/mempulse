@@ -4,17 +4,9 @@ use crate::{
 };
 
 /// Public mempool submission transport.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PublicTxTransport {
     signer: LocalSigner,
-}
-
-impl Default for PublicTxTransport {
-    fn default() -> Self {
-        Self {
-            signer: LocalSigner::default(),
-        }
-    }
 }
 
 impl PublicTxTransport {

@@ -76,7 +76,11 @@ impl StateProvider for MockFullStateProvider {
         Ok(None)
     }
 
-    fn storage_slot(&self, _address: Address, _slot: [u8; 32]) -> Result<Option<[u8; 32]>, SimError> {
+    fn storage_slot(
+        &self,
+        _address: Address,
+        _slot: [u8; 32],
+    ) -> Result<Option<[u8; 32]>, SimError> {
         self.storage_calls.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }

@@ -50,8 +50,10 @@ impl BackfillWriter {
     /// Applies events in deterministic order and returns insertion/prune counters.
     pub fn apply_events(&mut self, events: &[EventEnvelope], now_unix_ms: i64) -> BackfillSummary {
         let sorted = captured_window_slice(events, self.config.retention_window_ms, now_unix_ms);
-        let mut summary = BackfillSummary::default();
-        summary.pruned_by_retention = events.len().saturating_sub(sorted.len()) as u64;
+        let mut summary = BackfillSummary {
+            pruned_by_retention: events.len().saturating_sub(sorted.len()) as u64,
+            ..BackfillSummary::default()
+        };
         for event in sorted {
             if !self.seen_seq_ids.insert(event.seq_id) {
                 summary.skipped_duplicates = summary.skipped_duplicates.saturating_add(1);

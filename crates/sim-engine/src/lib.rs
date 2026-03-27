@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-mod state_provider;
 mod fork_state;
+mod state_provider;
 
 use common::{Address, TxHash};
 use event_log::TxDecoded;

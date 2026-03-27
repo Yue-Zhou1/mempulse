@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod profit_model;
 mod scoring;
 mod strategies;
 mod strategy_config;
-pub mod profit_model;
 
 use common::{Address, TxHash};
 use event_log::TxDecoded;
@@ -15,11 +15,11 @@ use scoring::ScoreBreakdown;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
+pub use profit_model::{ProfitEstimate, ProfitRankedCandidate, rank_with_profit_model};
 pub use scoring::ScoreBreakdown as OpportunityScoreBreakdown;
 pub use scoring::scorer_version;
-pub use strategy_config::StrategyConfig;
 pub use strategies::{StrategyKind, strategy_version};
-pub use profit_model::{ProfitEstimate, ProfitRankedCandidate, rank_with_profit_model};
+pub use strategy_config::StrategyConfig;
 
 /// Searcher-facing transaction input with borrowed or owned calldata.
 #[derive(Clone, Debug, Eq, PartialEq)]

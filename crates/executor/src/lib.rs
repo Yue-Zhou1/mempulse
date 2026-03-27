@@ -26,4 +26,4 @@ pub use orderflow_sources::{OrderflowSource, OrderflowSourceKind};
 pub use submission_router::{
     ExecutionRequest, RouteKind, SubmissionError, SubmissionOutcome, SubmissionRouter,
 };
-pub use wallet_allocator::{WalletAssignment, WalletAllocator};
+pub use wallet_allocator::{WalletAllocator, WalletAssignment};

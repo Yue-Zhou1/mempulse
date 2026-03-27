@@ -48,8 +48,8 @@ use storage::{
     ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
     ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
     InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink, PaperTradingReport,
-    ReconciliationReport, StorageTryEnqueueError,
-    StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
+    ReconciliationReport, StorageTryEnqueueError, StorageWriteHandle, StorageWriteOp,
+    StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
 use stream_broadcast::{DashboardStreamBroadcastEvent, DashboardStreamBroadcaster};
 use tokio::time::MissedTickBehavior;
@@ -1276,7 +1276,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/builder/snapshot", get(builder_snapshot))
         .route("/builder/metrics", get(builder_metrics))
         .route("/relay/dry-run/status", get(relay_dry_run_status))
-        .route("/execution/inclusions/latest", get(execution_inclusions_latest))
+        .route(
+            "/execution/inclusions/latest",
+            get(execution_inclusions_latest),
+        )
         .route("/execution/wallets/health", get(execution_wallets_health))
         .route(
             "/execution/paper-trading/report",
@@ -2276,12 +2279,19 @@ async fn opportunities(
 }
 
 async fn execution_inclusions_latest(State(state): State<AppState>) -> Json<InclusionState> {
-    Json(state.provider.latest_inclusion_state().unwrap_or(InclusionState {
-        status: "unknown".to_owned(),
-    }))
+    Json(
+        state
+            .provider
+            .latest_inclusion_state()
+            .unwrap_or(InclusionState {
+                status: "unknown".to_owned(),
+            }),
+    )
 }
 
-async fn execution_wallets_health(State(state): State<AppState>) -> Json<Vec<WalletHealthResponse>> {
+async fn execution_wallets_health(
+    State(state): State<AppState>,
+) -> Json<Vec<WalletHealthResponse>> {
     Json(state.provider.wallet_health())
 }
 

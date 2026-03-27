@@ -5,7 +5,8 @@ use tower::util::ServiceExt;
 use viz_api::{build_router, default_state_with_runtime_from_storage};
 
 #[tokio::test]
-async fn execution_readiness_contract_requires_shadow_or_canary_mode_for_protected_execution_routes() {
+async fn execution_readiness_contract_requires_shadow_or_canary_mode_for_protected_execution_routes()
+ {
     let body = get_json("/execution/readiness").await;
     assert!(body.contains("environment"));
     assert!(body.contains("signer_mode"));

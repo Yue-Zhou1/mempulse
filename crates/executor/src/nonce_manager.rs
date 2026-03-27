@@ -25,11 +25,7 @@ impl NonceManager {
     }
 
     /// Reserves and returns the next nonce for a wallet in a pool-scoped nonce domain.
-    pub fn reserve_in_pool(
-        &mut self,
-        pool: impl Into<String>,
-        wallet: impl Into<String>,
-    ) -> u64 {
+    pub fn reserve_in_pool(&mut self, pool: impl Into<String>, wallet: impl Into<String>) -> u64 {
         let pool = pool.into();
         let wallet = wallet.into();
         let domain_key = domain_key(&pool, &wallet);

@@ -17,6 +17,12 @@ fn address(name: &str) -> [u8; 20] {
 #[test]
 fn registry_covers_target_execution_protocols() {
     let registry = ProtocolRegistry::default_mainnet();
-    assert_eq!(registry.classify(Some(address("uniswap-v3")), None), "uniswap-v3");
-    assert_eq!(registry.classify(Some(address("curve-router")), None), "curve");
+    assert_eq!(
+        registry.classify(Some(address("uniswap-v3")), None),
+        "uniswap-v3"
+    );
+    assert_eq!(
+        registry.classify(Some(address("curve-router")), None),
+        "curve"
+    );
 }

@@ -149,8 +149,14 @@ pub fn run_captured_window_backtest(
         .count();
     let deterministic = replay_frames(events, ReplayMode::DeterministicEventReplay, 1);
     let snapshot = replay_frames(events, ReplayMode::SnapshotReplay, 1);
-    let deterministic_pending = deterministic.last().map(|frame| frame.pending.len()).unwrap_or(0);
-    let snapshot_pending = snapshot.last().map(|frame| frame.pending.len()).unwrap_or(0);
+    let deterministic_pending = deterministic
+        .last()
+        .map(|frame| frame.pending.len())
+        .unwrap_or(0);
+    let snapshot_pending = snapshot
+        .last()
+        .map(|frame| frame.pending.len())
+        .unwrap_or(0);
     let simulation_parity_ratio = if deterministic_pending == snapshot_pending {
         1.0
     } else {

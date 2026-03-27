@@ -5,19 +5,10 @@ use crate::{
 };
 
 /// Private relay submission transport.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PrivateBundleTransport {
     signer: LocalSigner,
     relay_auth: RelayAuth,
-}
-
-impl Default for PrivateBundleTransport {
-    fn default() -> Self {
-        Self {
-            signer: LocalSigner::default(),
-            relay_auth: RelayAuth::default(),
-        }
-    }
 }
 
 impl PrivateBundleTransport {

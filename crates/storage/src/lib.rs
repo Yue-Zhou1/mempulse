@@ -1003,7 +1003,8 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
         storage
             .upsert_builder_lifecycle(project_builder_lifecycle(applied, event.ingest_ts_unix_ms));
     }
-    if let Some(execution_journal) = project_execution_journal(&event.payload, event.ingest_ts_unix_ms)
+    if let Some(execution_journal) =
+        project_execution_journal(&event.payload, event.ingest_ts_unix_ms)
     {
         storage.upsert_execution_journal(execution_journal);
     }
