@@ -99,3 +99,12 @@ groups:
         annotations:
           summary: Canary kill switch is active
           description: live execution kill switch is enabled; only investigation traffic should proceed.
+
+      - alert: ExecutionReadinessViolation
+        expr: mempulse_execution_pending_stuck_total > 0 and mempulse_execution_kill_switch_active == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Execution readiness contract violated
+          description: pending execution is stuck while kill switch remains off; block promotions and investigate governance controls.

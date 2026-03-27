@@ -14,6 +14,7 @@ the V2 alert pack.
 5. `ExecutionPendingTxStuck` (critical)
 6. `ExecutionRelayFailureSpike` (warning)
 7. `ExecutionKillSwitchActive` (warning)
+8. `ExecutionReadinessViolation` (critical)
 
 ## Initial Triage (first 5 minutes)
 
@@ -22,6 +23,7 @@ the V2 alert pack.
    - `GET /metrics` (Prometheus exposition)
    - `GET /metrics/snapshot`
    - `GET /alerts/evaluate`
+   - `GET /execution/readiness`
 3. Capture current deploy + runtime state:
    - git SHA
    - `VIZ_API_INGEST_MODE`
@@ -81,6 +83,12 @@ the V2 alert pack.
 2. Ensure canary capital limits are intact and no new live submissions are emitted.
 3. Gather execution journal + inclusion evidence, then clear kill switch only after root cause is addressed.
 
+### Readiness Contract Violation
+
+1. Check `GET /execution/readiness` and verify `environment` and `signer_mode` are promotion-safe.
+2. Freeze production promotions and follow `docs/runbooks/execution_change_management.md`.
+3. Run `bash scripts/verify_execution_readiness.sh` before clearing the incident.
+
 ## Exit Criteria
 
 Incident is resolved when:
@@ -88,3 +96,4 @@ Incident is resolved when:
 1. All active alerts are clear for 15 minutes.
 2. `GET /alerts/evaluate` returns no active warning/critical flags.
 3. Postmortem notes include timeline, root cause, and prevention action items.
+4. Readiness verification script passes in the target environment.

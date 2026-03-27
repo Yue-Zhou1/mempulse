@@ -6,7 +6,7 @@ pub mod auth;
 pub mod live_rpc;
 pub mod stream_broadcast;
 
-use auth::{ApiAuthConfig, ApiRateLimiter};
+use auth::{ApiAuthConfig, ApiRateLimiter, ExecutionReadiness, execution_readiness_from_env};
 use auto_impl::auto_impl;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -1286,6 +1286,7 @@ pub fn build_router(state: AppState) -> Router {
             "/execution/reconciliation/report",
             get(execution_reconciliation_report),
         )
+        .route("/execution/readiness", get(execution_readiness_contract))
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2292,6 +2293,10 @@ async fn execution_reconciliation_report(
     State(state): State<AppState>,
 ) -> Json<ReconciliationReport> {
     Json(state.provider.reconciliation_report())
+}
+
+async fn execution_readiness_contract() -> Json<ExecutionReadiness> {
+    Json(execution_readiness_from_env())
 }
 
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
