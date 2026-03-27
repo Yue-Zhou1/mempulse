@@ -4,6 +4,7 @@ mod canary;
 mod config;
 pub mod inclusion_tracker;
 pub mod nonce_manager;
+pub mod paper_trading;
 pub mod private_bundle;
 pub mod public_tx;
 pub mod relay_auth;

@@ -230,6 +230,13 @@ pub struct InclusionState {
     pub status: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Predicted vs realized paper-trading outcomes used by operator reports.
+pub struct PaperTradingReport {
+    pub predicted_value_wei: i128,
+    pub realized_value_wei: i128,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// Recovered nonce frontier keyed by wallet address.
 pub struct RecoveredNonceFrontier {
@@ -390,6 +397,7 @@ pub struct InMemoryStorage {
     nonce_frontier: RecoveredNonceFrontier,
     latest_inclusion_state: Option<InclusionState>,
     kill_switch_active: bool,
+    paper_trading_report: PaperTradingReport,
     market_stats: MarketStatsSnapshot,
     read_model_revision: u64,
 }
@@ -458,6 +466,7 @@ impl InMemoryStorage {
             nonce_frontier: RecoveredNonceFrontier::default(),
             latest_inclusion_state: None,
             kill_switch_active: false,
+            paper_trading_report: PaperTradingReport::default(),
             market_stats: MarketStatsSnapshot::default(),
             read_model_revision: 0,
         }
@@ -673,6 +682,10 @@ impl InMemoryStorage {
                 balance_wei: None,
             })
             .collect()
+    }
+
+    pub fn paper_trading_report(&self) -> PaperTradingReport {
+        self.paper_trading_report
     }
 
     /// Returns aggregated feature summary buckets sorted by count descending.
@@ -902,6 +915,18 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
         storage.latest_inclusion_state = Some(InclusionState {
             status: observed.status.clone(),
         });
+        if observed.status.eq_ignore_ascii_case("included") {
+            storage.paper_trading_report.realized_value_wei = storage
+                .paper_trading_report
+                .realized_value_wei
+                .saturating_add(1_000);
+        }
+    }
+    if let EventPayload::ExecutionIntentCreated(_) = &event.payload {
+        storage.paper_trading_report.predicted_value_wei = storage
+            .paper_trading_report
+            .predicted_value_wei
+            .saturating_add(1_000);
     }
 
     // Event append is the authority boundary; flat tables are derived here so replay and live

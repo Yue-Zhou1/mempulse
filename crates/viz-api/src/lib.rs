@@ -47,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{
     ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
     ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
-    InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink,
+    InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink, PaperTradingReport,
     StorageTryEnqueueError,
     StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
@@ -640,6 +640,7 @@ pub trait VizDataProvider: Send + Sync {
     fn transaction_detail_by_hash(&self, hash: &str) -> Option<TransactionDetail>;
     fn latest_inclusion_state(&self) -> Option<InclusionState>;
     fn wallet_health(&self) -> Vec<WalletHealthResponse>;
+    fn paper_trading_report(&self) -> PaperTradingReport;
     fn market_stats(&self) -> MarketStats;
     fn dashboard_cache_metrics(&self) -> DashboardCacheMetrics;
     #[must_use]
@@ -1006,6 +1007,10 @@ impl VizDataProvider for InMemoryVizProvider {
             .collect()
     }
 
+    fn paper_trading_report(&self) -> PaperTradingReport {
+        self.storage.read().paper_trading_report()
+    }
+
     fn market_stats(&self) -> MarketStats {
         map_market_stats(self.storage.read().market_stats_snapshot())
     }
@@ -1268,6 +1273,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/relay/dry-run/status", get(relay_dry_run_status))
         .route("/execution/inclusions/latest", get(execution_inclusions_latest))
         .route("/execution/wallets/health", get(execution_wallets_health))
+        .route(
+            "/execution/paper-trading/report",
+            get(execution_paper_trading_report),
+        )
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2266,6 +2275,10 @@ async fn execution_wallets_health(State(state): State<AppState>) -> Json<Vec<Wal
     Json(state.provider.wallet_health())
 }
 
+async fn execution_paper_trading_report(State(state): State<AppState>) -> Json<PaperTradingReport> {
+    Json(state.provider.paper_trading_report())
+}
+
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
     let limit = query.limit.unwrap_or(100).clamp(1, 5_000);
     let min_score = query.min_score.unwrap_or(0);
@@ -2467,6 +2480,8 @@ async fn sim_by_id(
 fn render_prometheus_metrics(state: &AppState) -> String {
     let snapshot = state.provider.metric_snapshot();
     let dashboard_cache_metrics = state.provider.dashboard_cache_metrics();
+    let inclusion_state = state.provider.latest_inclusion_state();
+    let wallet_health = state.provider.wallet_health();
     let drop_metrics = (state.live_rpc_drop_metrics_provider)();
     let scheduler_metrics = (state.scheduler_metrics_provider)();
     let builder_metrics = (state.builder_metrics_provider)();
@@ -2481,6 +2496,12 @@ fn render_prometheus_metrics(state: &AppState) -> String {
     } else {
         relay.total_accepted as f64 / relay.total_submissions as f64
     };
+    let execution_pending_stuck_total = inclusion_state
+        .as_ref()
+        .map(|state| u64::from(state.status.eq_ignore_ascii_case("pending")))
+        .unwrap_or(0);
+    let execution_kill_switch_active = u64::from(wallet_health.iter().any(|row| row.kill_switch));
+    let execution_relay_failure_total = relay.total_failed;
     let avg_build_ms = if dashboard_cache_metrics.refresh_total == 0 {
         0.0
     } else {
@@ -2634,6 +2655,12 @@ mempulse_relay_success_rate {relay_success_rate:.6}
 mempulse_relay_bundle_included_total {relay_accepted}
 # TYPE mempulse_relay_bundle_filtered_total counter
 mempulse_relay_bundle_filtered_total{{reason=\"dry_run_failed\"}} {relay_failed}
+# TYPE mempulse_execution_pending_stuck_total gauge
+mempulse_execution_pending_stuck_total {execution_pending_stuck_total}
+# TYPE mempulse_execution_relay_failure_total counter
+mempulse_execution_relay_failure_total {execution_relay_failure_total}
+# TYPE mempulse_execution_kill_switch_active gauge
+mempulse_execution_kill_switch_active {execution_kill_switch_active}
 # TYPE mempulse_clickhouse_batch_drop_total counter
 mempulse_clickhouse_batch_drop_total {ch_batch_drop}
 # TYPE mempulse_clickhouse_batch_insert_total counter
@@ -2721,6 +2748,9 @@ mempulse_clickhouse_hydration_duration_ms {ch_hydration_ms}
         sim_drop_stale = sim_metrics.stale_drop_total,
         relay_accepted = relay.total_accepted,
         relay_failed = relay.total_failed,
+        execution_pending_stuck_total = execution_pending_stuck_total,
+        execution_relay_failure_total = execution_relay_failure_total,
+        execution_kill_switch_active = execution_kill_switch_active,
         ch_batch_drop = clickhouse_metrics.batch_drop_total,
         ch_batch_insert = clickhouse_metrics.batch_insert_total,
         ch_last_batch_ms = clickhouse_metrics.last_batch_duration_ms,
@@ -3465,6 +3495,13 @@ mod tests {
                 kill_switch: false,
                 balance_wei: Some(1_000_000_000_000_000_000),
             }]
+        }
+
+        fn paper_trading_report(&self) -> PaperTradingReport {
+            PaperTradingReport {
+                predicted_value_wei: 1_500,
+                realized_value_wei: 1_200,
+            }
         }
 
         fn market_stats(&self) -> MarketStats {

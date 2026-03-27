@@ -73,6 +73,10 @@ impl VizDataProvider for EmptyProvider {
         Vec::new()
     }
 
+    fn paper_trading_report(&self) -> storage::PaperTradingReport {
+        storage::PaperTradingReport::default()
+    }
+
     fn market_stats(&self) -> MarketStats {
         MarketStats {
             total_signal_volume: 0,
