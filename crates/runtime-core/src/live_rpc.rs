@@ -78,6 +78,12 @@ const DEFAULT_SIM_QUEUE_CAPACITY: usize = 128;
 const DEFAULT_SIM_WORKER_COUNT: usize = 4;
 const SEARCHER_MIN_SCORE: u32 = 0;
 const SEARCHER_MAX_CANDIDATES: usize = 8;
+const CANARY_ALLOWLIST: &[&str] = &["backrun"];
+
+/// Returns whether the strategy is allowed for canary execution mode.
+pub fn is_canary_strategy_allowlisted(strategy: &str) -> bool {
+    CANARY_ALLOWLIST.contains(&strategy)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ExecutableOpportunity {
