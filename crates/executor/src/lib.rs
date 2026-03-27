@@ -9,6 +9,7 @@ pub mod public_tx;
 pub mod relay_auth;
 pub mod signer;
 pub mod submission_router;
+pub mod wallet_state;
 
 pub use canary::CanaryPolicy;
 pub use config::{ExecutionConfig, ExecutionMode};

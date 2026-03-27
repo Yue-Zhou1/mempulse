@@ -72,3 +72,30 @@ groups:
         annotations:
           summary: Relay success rate is below threshold
           description: relay success rate stayed below 50% after at least 20 bundle outcomes.
+
+      - alert: ExecutionPendingTxStuck
+        expr: mempulse_execution_pending_stuck_total > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Pending execution transaction is stuck
+          description: at least one pending execution has exceeded the stuck threshold for 2 minutes.
+
+      - alert: ExecutionRelayFailureSpike
+        expr: increase(mempulse_execution_relay_failure_total[5m]) > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Execution relay failures spiking
+          description: relay submission failures increased by more than 5 in the last 5 minutes.
+
+      - alert: ExecutionKillSwitchActive
+        expr: mempulse_execution_kill_switch_active > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: Canary kill switch is active
+          description: live execution kill switch is enabled; only investigation traffic should proceed.

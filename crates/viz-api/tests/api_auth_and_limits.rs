@@ -13,7 +13,7 @@ use viz_api::live_rpc::{
 };
 use viz_api::{
     AppState, DashboardCacheMetrics, MarketStats, ReplayPoint, TransactionDetail,
-    TransactionSummary, VizDataProvider, build_router,
+    TransactionSummary, VizDataProvider, WalletHealthResponse, build_router,
 };
 
 #[derive(Clone)]
@@ -67,6 +67,10 @@ impl VizDataProvider for EmptyProvider {
 
     fn latest_inclusion_state(&self) -> Option<storage::InclusionState> {
         None
+    }
+
+    fn wallet_health(&self) -> Vec<WalletHealthResponse> {
+        Vec::new()
     }
 
     fn market_stats(&self) -> MarketStats {

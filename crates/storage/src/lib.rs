@@ -248,6 +248,25 @@ impl RecoveredNonceFrontier {
     pub fn next_nonce(&self, wallet: Address) -> u64 {
         self.next_by_wallet.get(&wallet).copied().unwrap_or(0)
     }
+
+    pub fn wallet_entries(&self) -> Vec<(Address, u64)> {
+        let mut out = self
+            .next_by_wallet
+            .iter()
+            .map(|(wallet, next_nonce)| (*wallet, *next_nonce))
+            .collect::<Vec<_>>();
+        out.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        out
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Wallet-level execution health used by operator control surfaces.
+pub struct WalletHealthView {
+    pub address: Address,
+    pub next_nonce: u64,
+    pub kill_switch_active: bool,
+    pub balance_wei: Option<u128>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -370,6 +389,7 @@ pub struct InMemoryStorage {
     recent_tx_lookup: FastMap<TxHash, RecentTransactionRecord>,
     nonce_frontier: RecoveredNonceFrontier,
     latest_inclusion_state: Option<InclusionState>,
+    kill_switch_active: bool,
     market_stats: MarketStatsSnapshot,
     read_model_revision: u64,
 }
@@ -437,6 +457,7 @@ impl InMemoryStorage {
             recent_tx_lookup: FastMap::default(),
             nonce_frontier: RecoveredNonceFrontier::default(),
             latest_inclusion_state: None,
+            kill_switch_active: false,
             market_stats: MarketStatsSnapshot::default(),
             read_model_revision: 0,
         }
@@ -631,6 +652,27 @@ impl InMemoryStorage {
 
     pub fn latest_inclusion_state(&self) -> Option<&InclusionState> {
         self.latest_inclusion_state.as_ref()
+    }
+
+    pub fn set_kill_switch_active(&mut self, active: bool) {
+        self.kill_switch_active = active;
+    }
+
+    pub fn kill_switch_active(&self) -> bool {
+        self.kill_switch_active
+    }
+
+    pub fn wallet_health_views(&self) -> Vec<WalletHealthView> {
+        self.nonce_frontier
+            .wallet_entries()
+            .into_iter()
+            .map(|(address, next_nonce)| WalletHealthView {
+                address,
+                next_nonce,
+                kill_switch_active: self.kill_switch_active,
+                balance_wei: None,
+            })
+            .collect()
     }
 
     /// Returns aggregated feature summary buckets sorted by count descending.

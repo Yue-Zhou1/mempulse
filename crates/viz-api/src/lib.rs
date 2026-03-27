@@ -409,6 +409,15 @@ pub struct TransactionDetail {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Wallet execution health surfaced for operators.
+pub struct WalletHealthResponse {
+    pub address: String,
+    pub nonce: u64,
+    pub kill_switch: bool,
+    pub balance_wei: Option<u128>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Health-check response payload.
 pub struct HealthResponse {
     pub status: String,
@@ -630,6 +639,7 @@ pub trait VizDataProvider: Send + Sync {
     fn transaction_details(&self, limit: usize) -> Vec<TransactionDetail>;
     fn transaction_detail_by_hash(&self, hash: &str) -> Option<TransactionDetail>;
     fn latest_inclusion_state(&self) -> Option<InclusionState>;
+    fn wallet_health(&self) -> Vec<WalletHealthResponse>;
     fn market_stats(&self) -> MarketStats;
     fn dashboard_cache_metrics(&self) -> DashboardCacheMetrics;
     #[must_use]
@@ -982,6 +992,20 @@ impl VizDataProvider for InMemoryVizProvider {
         self.storage.read().latest_inclusion_state().cloned()
     }
 
+    fn wallet_health(&self) -> Vec<WalletHealthResponse> {
+        self.storage
+            .read()
+            .wallet_health_views()
+            .into_iter()
+            .map(|row| WalletHealthResponse {
+                address: format_bytes(&row.address),
+                nonce: row.next_nonce,
+                kill_switch: row.kill_switch_active,
+                balance_wei: row.balance_wei,
+            })
+            .collect()
+    }
+
     fn market_stats(&self) -> MarketStats {
         map_market_stats(self.storage.read().market_stats_snapshot())
     }
@@ -1243,6 +1267,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/builder/metrics", get(builder_metrics))
         .route("/relay/dry-run/status", get(relay_dry_run_status))
         .route("/execution/inclusions/latest", get(execution_inclusions_latest))
+        .route("/execution/wallets/health", get(execution_wallets_health))
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -2235,6 +2260,10 @@ async fn execution_inclusions_latest(State(state): State<AppState>) -> Json<Incl
     Json(state.provider.latest_inclusion_state().unwrap_or(InclusionState {
         status: "unknown".to_owned(),
     }))
+}
+
+async fn execution_wallets_health(State(state): State<AppState>) -> Json<Vec<WalletHealthResponse>> {
+    Json(state.provider.wallet_health())
 }
 
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
@@ -3427,6 +3456,15 @@ mod tests {
             Some(InclusionState {
                 status: "included".to_owned(),
             })
+        }
+
+        fn wallet_health(&self) -> Vec<WalletHealthResponse> {
+            vec![WalletHealthResponse {
+                address: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                nonce: 7,
+                kill_switch: false,
+                balance_wei: Some(1_000_000_000_000_000_000),
+            }]
         }
 
         fn market_stats(&self) -> MarketStats {
