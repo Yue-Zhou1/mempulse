@@ -49,16 +49,10 @@ impl BackfillWriter {
 
     /// Applies events in deterministic order and returns insertion/prune counters.
     pub fn apply_events(&mut self, events: &[EventEnvelope], now_unix_ms: i64) -> BackfillSummary {
-        let retention_cutoff = now_unix_ms.saturating_sub(self.config.retention_window_ms);
-        let mut sorted = events.to_vec();
-        sort_deterministic(&mut sorted);
-
+        let sorted = captured_window_slice(events, self.config.retention_window_ms, now_unix_ms);
         let mut summary = BackfillSummary::default();
+        summary.pruned_by_retention = events.len().saturating_sub(sorted.len()) as u64;
         for event in sorted {
-            if event.ingest_ts_unix_ms < retention_cutoff {
-                summary.pruned_by_retention = summary.pruned_by_retention.saturating_add(1);
-                continue;
-            }
             if !self.seen_seq_ids.insert(event.seq_id) {
                 summary.skipped_duplicates = summary.skipped_duplicates.saturating_add(1);
                 continue;
@@ -69,4 +63,20 @@ impl BackfillWriter {
         }
         summary
     }
+}
+
+/// Returns a deterministically sorted captured window filtered by retention settings.
+pub fn captured_window_slice(
+    events: &[EventEnvelope],
+    retention_window_ms: i64,
+    now_unix_ms: i64,
+) -> Vec<EventEnvelope> {
+    let retention_cutoff = now_unix_ms.saturating_sub(retention_window_ms.max(1));
+    let mut out = events
+        .iter()
+        .filter(|event| event.ingest_ts_unix_ms >= retention_cutoff)
+        .cloned()
+        .collect::<Vec<_>>();
+    sort_deterministic(&mut out);
+    out
 }
