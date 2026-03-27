@@ -3,6 +3,7 @@
 use crate::{
     OpportunityCandidate,
     scoring::{ScoreBreakdown, scorer_version},
+    strategy_config::StrategyConfig,
 };
 use feature_engine::{FeaturedTransaction, version as feature_engine_version};
 
@@ -35,12 +36,13 @@ pub const fn strategy_version(kind: StrategyKind) -> &'static str {
 pub(crate) fn rank_transaction(
     featured: &FeaturedTransaction,
     min_score: u32,
+    strategy_config: &StrategyConfig,
 ) -> Vec<OpportunityCandidate> {
     let mut candidates = Vec::with_capacity(3);
     for candidate in [
-        evaluate_sandwich_candidate(featured),
-        evaluate_backrun_candidate(featured),
-        evaluate_arb_candidate(featured),
+        evaluate_sandwich_candidate(featured, strategy_config),
+        evaluate_backrun_candidate(featured, strategy_config),
+        evaluate_arb_candidate(featured, strategy_config),
     ]
     .into_iter()
     .flatten()
@@ -58,7 +60,10 @@ fn structural_bonus(featured: &FeaturedTransaction) -> u32 {
     calldata_bonus + gas_bonus
 }
 
-fn evaluate_sandwich_candidate(featured: &FeaturedTransaction) -> Option<OpportunityCandidate> {
+fn evaluate_sandwich_candidate(
+    featured: &FeaturedTransaction,
+    strategy_config: &StrategyConfig,
+) -> Option<OpportunityCandidate> {
     let analysis = featured.analysis;
     if analysis.category != "swap" || analysis.mev_score < 70 {
         return None;
@@ -71,7 +76,7 @@ fn evaluate_sandwich_candidate(featured: &FeaturedTransaction) -> Option<Opportu
         mev_component: analysis.mev_score as u32 * 120,
         urgency_component: analysis.urgency_score as u32 * 25,
         structural_component: structural_bonus(featured),
-        strategy_bonus: 500,
+        strategy_bonus: strategy_config.strategy_bonus(StrategyKind::SandwichCandidate),
     };
     let reasons = vec![
         format!("mev_score={}*120", analysis.mev_score),
@@ -80,7 +85,7 @@ fn evaluate_sandwich_candidate(featured: &FeaturedTransaction) -> Option<Opportu
             "calldata/gas structural bonus={}",
             breakdown.structural_component
         ),
-        "strategy bonus=500".to_owned(),
+        format!("strategy bonus={}", breakdown.strategy_bonus),
     ];
     Some(candidate(
         StrategyKind::SandwichCandidate,
@@ -90,7 +95,10 @@ fn evaluate_sandwich_candidate(featured: &FeaturedTransaction) -> Option<Opportu
     ))
 }
 
-fn evaluate_backrun_candidate(featured: &FeaturedTransaction) -> Option<OpportunityCandidate> {
+fn evaluate_backrun_candidate(
+    featured: &FeaturedTransaction,
+    strategy_config: &StrategyConfig,
+) -> Option<OpportunityCandidate> {
     let analysis = featured.analysis;
     if analysis.category != "swap" || analysis.mev_score < 55 || analysis.urgency_score < 12 {
         return None;
@@ -100,7 +108,7 @@ fn evaluate_backrun_candidate(featured: &FeaturedTransaction) -> Option<Opportun
         mev_component: analysis.mev_score as u32 * 100,
         urgency_component: analysis.urgency_score as u32 * 20,
         structural_component: structural_bonus(featured),
-        strategy_bonus: 300,
+        strategy_bonus: strategy_config.strategy_bonus(StrategyKind::BackrunCandidate),
     };
     let reasons = vec![
         format!("mev_score={}*100", analysis.mev_score),
@@ -109,7 +117,7 @@ fn evaluate_backrun_candidate(featured: &FeaturedTransaction) -> Option<Opportun
             "calldata/gas structural bonus={}",
             breakdown.structural_component
         ),
-        "strategy bonus=300".to_owned(),
+        format!("strategy bonus={}", breakdown.strategy_bonus),
     ];
     Some(candidate(
         StrategyKind::BackrunCandidate,
@@ -119,7 +127,10 @@ fn evaluate_backrun_candidate(featured: &FeaturedTransaction) -> Option<Opportun
     ))
 }
 
-fn evaluate_arb_candidate(featured: &FeaturedTransaction) -> Option<OpportunityCandidate> {
+fn evaluate_arb_candidate(
+    featured: &FeaturedTransaction,
+    strategy_config: &StrategyConfig,
+) -> Option<OpportunityCandidate> {
     let analysis = featured.analysis;
     if analysis.category != "swap" || analysis.mev_score < 50 {
         return None;
@@ -129,7 +140,7 @@ fn evaluate_arb_candidate(featured: &FeaturedTransaction) -> Option<OpportunityC
         mev_component: analysis.mev_score as u32 * 90,
         urgency_component: analysis.urgency_score as u32 * 15,
         structural_component: structural_bonus(featured),
-        strategy_bonus: 200,
+        strategy_bonus: strategy_config.strategy_bonus(StrategyKind::ArbCandidate),
     };
     let reasons = vec![
         format!("mev_score={}*90", analysis.mev_score),
@@ -138,7 +149,7 @@ fn evaluate_arb_candidate(featured: &FeaturedTransaction) -> Option<OpportunityC
             "calldata/gas structural bonus={}",
             breakdown.structural_component
         ),
-        "strategy bonus=200".to_owned(),
+        format!("strategy bonus={}", breakdown.strategy_bonus),
     ];
     Some(candidate(
         StrategyKind::ArbCandidate,
