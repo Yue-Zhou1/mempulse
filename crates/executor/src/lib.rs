@@ -4,6 +4,7 @@ pub mod builder_selection;
 mod canary;
 mod config;
 pub mod inclusion_tracker;
+pub mod kms_signer;
 pub mod nonce_manager;
 pub mod orderflow_sources;
 pub mod paper_trading;

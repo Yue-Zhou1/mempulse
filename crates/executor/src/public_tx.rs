@@ -1,24 +1,24 @@
 use crate::{
-    signer::Signer,
+    signer::LocalSigner,
     submission_router::{ExecutionRequest, SubmissionError, SubmissionOutcome},
 };
 
 /// Public mempool submission transport.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicTxTransport {
-    signer: Signer,
+    signer: LocalSigner,
 }
 
 impl Default for PublicTxTransport {
     fn default() -> Self {
         Self {
-            signer: Signer::default(),
+            signer: LocalSigner::default(),
         }
     }
 }
 
 impl PublicTxTransport {
-    pub fn new(signer: Signer) -> Self {
+    pub fn new(signer: LocalSigner) -> Self {
         Self { signer }
     }
 

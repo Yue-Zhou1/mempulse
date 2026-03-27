@@ -1,27 +1,27 @@
 use crate::{
     relay_auth::RelayAuth,
-    signer::Signer,
+    signer::LocalSigner,
     submission_router::{ExecutionRequest, SubmissionError, SubmissionOutcome},
 };
 
 /// Private relay submission transport.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrivateBundleTransport {
-    signer: Signer,
+    signer: LocalSigner,
     relay_auth: RelayAuth,
 }
 
 impl Default for PrivateBundleTransport {
     fn default() -> Self {
         Self {
-            signer: Signer::default(),
+            signer: LocalSigner::default(),
             relay_auth: RelayAuth::default(),
         }
     }
 }
 
 impl PrivateBundleTransport {
-    pub fn new(signer: Signer, relay_auth: RelayAuth) -> Self {
+    pub fn new(signer: LocalSigner, relay_auth: RelayAuth) -> Self {
         Self { signer, relay_auth }
     }
 
