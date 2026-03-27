@@ -225,6 +225,32 @@ pub struct ExecutionJournalRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Latest durable inclusion state projected from inclusion observations.
+pub struct InclusionState {
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Recovered nonce frontier keyed by wallet address.
+pub struct RecoveredNonceFrontier {
+    next_by_wallet: FastMap<Address, u64>,
+}
+
+impl RecoveredNonceFrontier {
+    fn observe_reserved(&mut self, wallet: Address, nonce: u64) {
+        let next = nonce.saturating_add(1);
+        self.next_by_wallet
+            .entry(wallet)
+            .and_modify(|current| *current = (*current).max(next))
+            .or_insert(next);
+    }
+
+    pub fn next_nonce(&self, wallet: Address) -> u64 {
+        self.next_by_wallet.get(&wallet).copied().unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Transaction lifecycle projection derived from event-log status changes.
 pub struct TxLifecycleRecord {
     pub hash: TxHash,
@@ -292,6 +318,19 @@ pub fn scan_events_cursor_start(events: &[EventEnvelope], from_seq_id: u64) -> u
     events.partition_point(|event| event.seq_id <= from_seq_id)
 }
 
+/// Rebuilds reserved nonce state from execution journal events during restart replay.
+pub fn recover_reserved_nonces(
+    events: impl IntoIterator<Item = EventEnvelope>,
+) -> RecoveredNonceFrontier {
+    let mut recovered = RecoveredNonceFrontier::default();
+    for event in events {
+        if let EventPayload::NonceReserved(reserved) = event.payload {
+            recovered.observe_reserved(reserved.wallet, reserved.nonce);
+        }
+    }
+    recovered
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// Restart-time plan describing whether scheduler state can be rehydrated from storage.
 pub struct SchedulerRehydrationPlan {
@@ -329,6 +368,8 @@ pub struct InMemoryStorage {
     recent_tx_order: VecDeque<TxHash>,
     recent_tx_counts: FastMap<TxHash, usize>,
     recent_tx_lookup: FastMap<TxHash, RecentTransactionRecord>,
+    nonce_frontier: RecoveredNonceFrontier,
+    latest_inclusion_state: Option<InclusionState>,
     market_stats: MarketStatsSnapshot,
     read_model_revision: u64,
 }
@@ -394,6 +435,8 @@ impl InMemoryStorage {
             recent_tx_order: VecDeque::new(),
             recent_tx_counts: FastMap::default(),
             recent_tx_lookup: FastMap::default(),
+            nonce_frontier: RecoveredNonceFrontier::default(),
+            latest_inclusion_state: None,
             market_stats: MarketStatsSnapshot::default(),
             read_model_revision: 0,
         }
@@ -580,6 +623,14 @@ impl InMemoryStorage {
 
     pub fn execution_journal(&self) -> &VecDeque<ExecutionJournalRecord> {
         &self.execution_journal
+    }
+
+    pub fn nonce_frontier(&self) -> &RecoveredNonceFrontier {
+        &self.nonce_frontier
+    }
+
+    pub fn latest_inclusion_state(&self) -> Option<&InclusionState> {
+        self.latest_inclusion_state.as_ref()
     }
 
     /// Returns aggregated feature summary buckets sorted by count descending.
@@ -800,6 +851,16 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
                 .max(event.ingest_ts_unix_ms),
         );
     }
+    if let EventPayload::NonceReserved(reserved) = &event.payload {
+        storage
+            .nonce_frontier
+            .observe_reserved(reserved.wallet, reserved.nonce);
+    }
+    if let EventPayload::InclusionObserved(observed) = &event.payload {
+        storage.latest_inclusion_state = Some(InclusionState {
+            status: observed.status.clone(),
+        });
+    }
 
     // Event append is the authority boundary; flat tables are derived here so replay and live
     // ingest drive the same projection code path.
@@ -871,6 +932,8 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
         | EventPayload::ExecutionIntentCreated(_)
         | EventPayload::ExecutionBlockedByRisk(_)
         | EventPayload::ExecutionSubmitted(_)
+        | EventPayload::NonceReserved(_)
+        | EventPayload::InclusionObserved(_)
         | EventPayload::TxReady(_)
         | EventPayload::TxBlocked(_) => None,
     };
@@ -1610,6 +1673,8 @@ fn project_execution_journal(
         | EventPayload::SimCompleted(_)
         | EventPayload::AssemblyDecisionApplied(_)
         | EventPayload::BundleSubmitted(_)
+        | EventPayload::NonceReserved(_)
+        | EventPayload::InclusionObserved(_)
         | EventPayload::TxReplaced(_)
         | EventPayload::TxDropped(_)
         | EventPayload::TxConfirmedProvisional(_)

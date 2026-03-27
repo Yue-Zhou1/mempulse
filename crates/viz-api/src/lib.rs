@@ -47,7 +47,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use storage::{
     ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
     ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
-    InMemoryStorage, MarketStatsSnapshot, NoopClickHouseSink, StorageTryEnqueueError,
+    InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink,
+    StorageTryEnqueueError,
     StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
 use stream_broadcast::{DashboardStreamBroadcastEvent, DashboardStreamBroadcaster};
@@ -628,6 +629,7 @@ pub trait VizDataProvider: Send + Sync {
     fn recent_transactions(&self, limit: usize) -> Vec<TransactionSummary>;
     fn transaction_details(&self, limit: usize) -> Vec<TransactionDetail>;
     fn transaction_detail_by_hash(&self, hash: &str) -> Option<TransactionDetail>;
+    fn latest_inclusion_state(&self) -> Option<InclusionState>;
     fn market_stats(&self) -> MarketStats;
     fn dashboard_cache_metrics(&self) -> DashboardCacheMetrics;
     #[must_use]
@@ -976,6 +978,10 @@ impl VizDataProvider for InMemoryVizProvider {
             .collect()
     }
 
+    fn latest_inclusion_state(&self) -> Option<InclusionState> {
+        self.storage.read().latest_inclusion_state().cloned()
+    }
+
     fn market_stats(&self) -> MarketStats {
         map_market_stats(self.storage.read().market_stats_snapshot())
     }
@@ -1236,6 +1242,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/builder/snapshot", get(builder_snapshot))
         .route("/builder/metrics", get(builder_metrics))
         .route("/relay/dry-run/status", get(relay_dry_run_status))
+        .route("/execution/inclusions/latest", get(execution_inclusions_latest))
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1708,6 +1715,8 @@ fn sanitize_scheduler_snapshot_for_rehydration(
             | EventPayload::ExecutionIntentCreated(_)
             | EventPayload::ExecutionBlockedByRisk(_)
             | EventPayload::ExecutionSubmitted(_)
+            | EventPayload::NonceReserved(_)
+            | EventPayload::InclusionObserved(_)
             | EventPayload::TxReady(_)
             | EventPayload::TxBlocked(_) => {}
         }
@@ -1923,6 +1932,8 @@ fn event_payload_type(payload: &EventPayload) -> &str {
         EventPayload::ExecutionIntentCreated(_) => "ExecutionIntentCreated",
         EventPayload::ExecutionBlockedByRisk(_) => "ExecutionBlockedByRisk",
         EventPayload::ExecutionSubmitted(_) => "ExecutionSubmitted",
+        EventPayload::NonceReserved(_) => "NonceReserved",
+        EventPayload::InclusionObserved(_) => "InclusionObserved",
         EventPayload::TxReplaced(_) => "TxReplaced",
         EventPayload::TxDropped(_) => "TxDropped",
         EventPayload::TxConfirmedProvisional(_) => "TxConfirmedProvisional",
@@ -2218,6 +2229,12 @@ async fn opportunities(
     Query(query): Query<TransactionsQuery>,
 ) -> Json<Vec<OpportunityDetail>> {
     Json(filtered_opportunities(&state, &query))
+}
+
+async fn execution_inclusions_latest(State(state): State<AppState>) -> Json<InclusionState> {
+    Json(state.provider.latest_inclusion_state().unwrap_or(InclusionState {
+        status: "unknown".to_owned(),
+    }))
 }
 
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
@@ -3404,6 +3421,12 @@ mod tests {
             self.transaction_details(100)
                 .into_iter()
                 .find(|row| row.hash == hash)
+        }
+
+        fn latest_inclusion_state(&self) -> Option<InclusionState> {
+            Some(InclusionState {
+                status: "included".to_owned(),
+            })
         }
 
         fn market_stats(&self) -> MarketStats {

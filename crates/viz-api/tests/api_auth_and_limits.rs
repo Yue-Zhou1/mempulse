@@ -65,6 +65,10 @@ impl VizDataProvider for EmptyProvider {
         None
     }
 
+    fn latest_inclusion_state(&self) -> Option<storage::InclusionState> {
+        None
+    }
+
     fn market_stats(&self) -> MarketStats {
         MarketStats {
             total_signal_volume: 0,

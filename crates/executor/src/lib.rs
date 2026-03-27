@@ -2,6 +2,7 @@
 
 mod canary;
 mod config;
+pub mod inclusion_tracker;
 pub mod nonce_manager;
 pub mod private_bundle;
 pub mod public_tx;

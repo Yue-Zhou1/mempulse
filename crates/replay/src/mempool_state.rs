@@ -302,7 +302,9 @@ impl MempoolState {
             | EventPayload::BundleSubmitted(_)
             | EventPayload::ExecutionIntentCreated(_)
             | EventPayload::ExecutionBlockedByRisk(_)
-            | EventPayload::ExecutionSubmitted(_) => Vec::new(),
+            | EventPayload::ExecutionSubmitted(_)
+            | EventPayload::NonceReserved(_)
+            | EventPayload::InclusionObserved(_) => Vec::new(),
         }
     }
 

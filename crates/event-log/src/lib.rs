@@ -88,6 +88,8 @@ pub enum EventPayload {
     ExecutionIntentCreated(ExecutionIntentCreated),
     ExecutionBlockedByRisk(ExecutionBlockedByRisk),
     ExecutionSubmitted(ExecutionSubmitted),
+    NonceReserved(NonceReserved),
+    InclusionObserved(InclusionObserved),
     TxReplaced(TxReplaced),
     TxDropped(TxDropped),
     TxConfirmedProvisional(TxConfirmed),
@@ -113,6 +115,8 @@ impl EventPayload {
             EventPayload::ExecutionIntentCreated(e) => e.hash,
             EventPayload::ExecutionBlockedByRisk(e) => e.hash,
             EventPayload::ExecutionSubmitted(e) => e.hash,
+            EventPayload::NonceReserved(e) => e.hash,
+            EventPayload::InclusionObserved(e) => e.hash,
             EventPayload::TxReplaced(e) => e.hash,
             EventPayload::TxDropped(e) => e.hash,
             EventPayload::TxConfirmedProvisional(e) => e.hash,
@@ -299,6 +303,23 @@ pub struct ExecutionSubmitted {
     pub hash: TxHash,
     pub relay: String,
     pub submission_id: String,
+}
+
+/// Reserved nonce record emitted when the executor reserves a live nonce.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NonceReserved {
+    pub hash: TxHash,
+    pub wallet: Address,
+    pub nonce: u64,
+}
+
+/// Inclusion status update for a previously submitted transaction or bundle.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InclusionObserved {
+    pub hash: TxHash,
+    pub status: String,
+    #[serde(default)]
+    pub block_number: Option<u64>,
 }
 
 /// Replacement relation between two transaction hashes.
