@@ -267,6 +267,13 @@ impl RecoveredNonceFrontier {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Recovered execution state used to resume crash-interrupted submissions safely.
+pub struct RecoveredExecutionState {
+    pub pending_submission_count: usize,
+    pub nonce_frontier: RecoveredNonceFrontier,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Wallet-level execution health used by operator control surfaces.
 pub struct WalletHealthView {
@@ -355,6 +362,36 @@ pub fn recover_reserved_nonces(
         }
     }
     recovered
+}
+
+/// Rebuilds pending execution submissions and reserved nonces from restart journals.
+pub fn recover_execution_state(
+    events: impl IntoIterator<Item = EventEnvelope>,
+) -> AnyResult<RecoveredExecutionState> {
+    let mut pending_hashes = FastSet::default();
+    let mut nonce_frontier = RecoveredNonceFrontier::default();
+
+    for event in events {
+        match event.payload {
+            EventPayload::ExecutionSubmitted(submitted) => {
+                pending_hashes.insert(submitted.hash);
+            }
+            EventPayload::InclusionObserved(observed) => {
+                if !observed.status.eq_ignore_ascii_case("pending") {
+                    pending_hashes.remove(&observed.hash);
+                }
+            }
+            EventPayload::NonceReserved(reserved) => {
+                nonce_frontier.observe_reserved(reserved.wallet, reserved.nonce);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(RecoveredExecutionState {
+        pending_submission_count: pending_hashes.len(),
+        nonce_frontier,
+    })
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
