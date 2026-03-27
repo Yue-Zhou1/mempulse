@@ -21,6 +21,10 @@ name = "pipeline_latency"
 harness = false
 
 [[bench]]
+name = "execution_latency"
+harness = false
+
+[[bench]]
 name = "scheduler_pipeline"
 harness = false
 

@@ -79,10 +79,16 @@ const DEFAULT_SIM_WORKER_COUNT: usize = 4;
 const SEARCHER_MIN_SCORE: u32 = 0;
 const SEARCHER_MAX_CANDIDATES: usize = 8;
 const CANARY_ALLOWLIST: &[&str] = &["backrun"];
+const EXECUTION_CANDIDATE_STALE_AFTER_BLOCKS: u64 = 2;
 
 /// Returns whether the strategy is allowed for canary execution mode.
 pub fn is_canary_strategy_allowlisted(strategy: &str) -> bool {
     CANARY_ALLOWLIST.contains(&strategy)
+}
+
+/// Returns whether execution candidates should be considered stale at the current head.
+pub fn is_execution_candidate_stale(age_blocks: u64) -> bool {
+    age_blocks > EXECUTION_CANDIDATE_STALE_AFTER_BLOCKS
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

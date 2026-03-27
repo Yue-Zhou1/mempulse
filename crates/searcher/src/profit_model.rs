@@ -8,6 +8,8 @@ use common::TxHash;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub const DEFAULT_MAX_ADVERSE_SELECTION_SCORE: f64 = 0.85;
+
 /// Explicit profit estimate for a ranked candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProfitEstimate {
@@ -99,4 +101,14 @@ fn estimate_profit(
         gas_cost_wei,
         expected_value_wei,
     }
+}
+
+/// Converts a profit estimate into an adverse-selection score in [0.0, 1.0].
+pub fn adverse_selection_score(estimate: &ProfitEstimate) -> f64 {
+    if estimate.gross_value_wei == 0 {
+        return 1.0;
+    }
+
+    let retained = (estimate.expected_value_wei.max(0) as f64) / estimate.gross_value_wei as f64;
+    (1.0 - retained).clamp(0.0, 1.0)
 }
