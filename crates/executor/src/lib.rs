@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod accounting;
 pub mod builder_selection;
 mod canary;
 mod config;
@@ -11,6 +12,7 @@ pub mod paper_trading;
 pub mod private_bundle;
 pub mod public_tx;
 pub mod rebid_policy;
+pub mod reconciliation;
 pub mod relay_auth;
 pub mod signer;
 pub mod submission_router;

@@ -237,6 +237,14 @@ pub struct PaperTradingReport {
     pub realized_value_wei: i128,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Realized execution accounting totals exposed through reconciliation views.
+pub struct ReconciliationReport {
+    pub realized_pnl_wei: i128,
+    pub gas_spent_wei: u128,
+    pub inventory_delta_wei: i128,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// Recovered nonce frontier keyed by wallet address.
 pub struct RecoveredNonceFrontier {
@@ -435,6 +443,7 @@ pub struct InMemoryStorage {
     latest_inclusion_state: Option<InclusionState>,
     kill_switch_active: bool,
     paper_trading_report: PaperTradingReport,
+    reconciliation_report: ReconciliationReport,
     market_stats: MarketStatsSnapshot,
     read_model_revision: u64,
 }
@@ -504,6 +513,7 @@ impl InMemoryStorage {
             latest_inclusion_state: None,
             kill_switch_active: false,
             paper_trading_report: PaperTradingReport::default(),
+            reconciliation_report: ReconciliationReport::default(),
             market_stats: MarketStatsSnapshot::default(),
             read_model_revision: 0,
         }
@@ -723,6 +733,10 @@ impl InMemoryStorage {
 
     pub fn paper_trading_report(&self) -> PaperTradingReport {
         self.paper_trading_report
+    }
+
+    pub fn reconciliation_report(&self) -> ReconciliationReport {
+        self.reconciliation_report
     }
 
     /// Returns aggregated feature summary buckets sorted by count descending.
@@ -957,7 +971,21 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
                 .paper_trading_report
                 .realized_value_wei
                 .saturating_add(1_000);
+            storage.reconciliation_report.realized_pnl_wei = storage
+                .reconciliation_report
+                .realized_pnl_wei
+                .saturating_add(1_000);
+            storage.reconciliation_report.inventory_delta_wei = storage
+                .reconciliation_report
+                .inventory_delta_wei
+                .saturating_add(1);
         }
+    }
+    if let EventPayload::ExecutionSubmitted(_) = &event.payload {
+        storage.reconciliation_report.gas_spent_wei = storage
+            .reconciliation_report
+            .gas_spent_wei
+            .saturating_add(21_000);
     }
     if let EventPayload::ExecutionIntentCreated(_) = &event.payload {
         storage.paper_trading_report.predicted_value_wei = storage

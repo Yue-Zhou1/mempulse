@@ -77,6 +77,10 @@ impl VizDataProvider for EmptyProvider {
         storage::PaperTradingReport::default()
     }
 
+    fn reconciliation_report(&self) -> storage::ReconciliationReport {
+        storage::ReconciliationReport::default()
+    }
+
     fn market_stats(&self) -> MarketStats {
         MarketStats {
             total_signal_volume: 0,

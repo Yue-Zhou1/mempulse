@@ -48,7 +48,7 @@ use storage::{
     ClickHouseBatchSink, ClickHouseConfig, ClickHouseHttpSink, ClickHouseMetrics,
     ClickHouseMetricsProvider, ClickHouseMetricsSnapshot, EventStore, HydrationService,
     InMemoryStorage, InclusionState, MarketStatsSnapshot, NoopClickHouseSink, PaperTradingReport,
-    StorageTryEnqueueError,
+    ReconciliationReport, StorageTryEnqueueError,
     StorageWriteHandle, StorageWriteOp, StorageWriterConfig, TxFullRecord, spawn_single_writer,
 };
 use stream_broadcast::{DashboardStreamBroadcastEvent, DashboardStreamBroadcaster};
@@ -641,6 +641,7 @@ pub trait VizDataProvider: Send + Sync {
     fn latest_inclusion_state(&self) -> Option<InclusionState>;
     fn wallet_health(&self) -> Vec<WalletHealthResponse>;
     fn paper_trading_report(&self) -> PaperTradingReport;
+    fn reconciliation_report(&self) -> ReconciliationReport;
     fn market_stats(&self) -> MarketStats;
     fn dashboard_cache_metrics(&self) -> DashboardCacheMetrics;
     #[must_use]
@@ -1011,6 +1012,10 @@ impl VizDataProvider for InMemoryVizProvider {
         self.storage.read().paper_trading_report()
     }
 
+    fn reconciliation_report(&self) -> ReconciliationReport {
+        self.storage.read().reconciliation_report()
+    }
+
     fn market_stats(&self) -> MarketStats {
         map_market_stats(self.storage.read().market_stats_snapshot())
     }
@@ -1276,6 +1281,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/execution/paper-trading/report",
             get(execution_paper_trading_report),
+        )
+        .route(
+            "/execution/reconciliation/report",
+            get(execution_reconciliation_report),
         )
         .route("/dashboard/events-v1", get(events_v1))
         .route_layer(middleware::from_fn_with_state(
@@ -2277,6 +2286,12 @@ async fn execution_wallets_health(State(state): State<AppState>) -> Json<Vec<Wal
 
 async fn execution_paper_trading_report(State(state): State<AppState>) -> Json<PaperTradingReport> {
     Json(state.provider.paper_trading_report())
+}
+
+async fn execution_reconciliation_report(
+    State(state): State<AppState>,
+) -> Json<ReconciliationReport> {
+    Json(state.provider.reconciliation_report())
 }
 
 fn filtered_opportunities(state: &AppState, query: &TransactionsQuery) -> Vec<OpportunityDetail> {
@@ -3501,6 +3516,14 @@ mod tests {
             PaperTradingReport {
                 predicted_value_wei: 1_500,
                 realized_value_wei: 1_200,
+            }
+        }
+
+        fn reconciliation_report(&self) -> ReconciliationReport {
+            ReconciliationReport {
+                realized_pnl_wei: 1_200,
+                gas_spent_wei: 21_000,
+                inventory_delta_wei: 1,
             }
         }
 
