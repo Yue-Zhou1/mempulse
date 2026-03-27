@@ -3,8 +3,14 @@
 mod canary;
 mod config;
 pub mod nonce_manager;
+pub mod private_bundle;
+pub mod public_tx;
+pub mod relay_auth;
 pub mod signer;
 pub mod submission_router;
 
 pub use canary::CanaryPolicy;
 pub use config::{ExecutionConfig, ExecutionMode};
+pub use submission_router::{
+    ExecutionRequest, RouteKind, SubmissionError, SubmissionOutcome, SubmissionRouter,
+};
