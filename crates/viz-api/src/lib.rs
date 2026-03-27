@@ -1705,6 +1705,9 @@ fn sanitize_scheduler_snapshot_for_rehydration(
             | EventPayload::SimCompleted(_)
             | EventPayload::AssemblyDecisionApplied(_)
             | EventPayload::BundleSubmitted(_)
+            | EventPayload::ExecutionIntentCreated(_)
+            | EventPayload::ExecutionBlockedByRisk(_)
+            | EventPayload::ExecutionSubmitted(_)
             | EventPayload::TxReady(_)
             | EventPayload::TxBlocked(_) => {}
         }
@@ -1917,6 +1920,9 @@ fn event_payload_type(payload: &EventPayload) -> &str {
         EventPayload::SimCompleted(_) => "SimCompleted",
         EventPayload::AssemblyDecisionApplied(_) => "AssemblyDecisionApplied",
         EventPayload::BundleSubmitted(_) => "BundleSubmitted",
+        EventPayload::ExecutionIntentCreated(_) => "ExecutionIntentCreated",
+        EventPayload::ExecutionBlockedByRisk(_) => "ExecutionBlockedByRisk",
+        EventPayload::ExecutionSubmitted(_) => "ExecutionSubmitted",
         EventPayload::TxReplaced(_) => "TxReplaced",
         EventPayload::TxDropped(_) => "TxDropped",
         EventPayload::TxConfirmedProvisional(_) => "TxConfirmedProvisional",

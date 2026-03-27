@@ -11,9 +11,9 @@ use anyhow::{Context, Result, anyhow};
 use builder::{AssemblyCandidate, AssemblyDecision};
 use common::{Address, CandidateId, SourceId, TxHash};
 use event_log::{
-    AssemblyDecisionApplied, BundleSubmitted, CandidateQueued, EventPayload, OppDetected,
-    SimCompleted, SimDispatched, TxBlocked, TxDecoded, TxDropped, TxFetched, TxReady, TxReplaced,
-    TxSeen,
+    AssemblyDecisionApplied, BundleSubmitted, CandidateQueued, EventPayload,
+    ExecutionIntentCreated, OppDetected, SimCompleted, SimDispatched, TxBlocked, TxDecoded,
+    TxDropped, TxFetched, TxReady, TxReplaced, TxSeen,
 };
 use feature_engine::{
     FeatureAnalysis, FeatureInput, analyze_transaction, version as feature_engine_version,
@@ -461,6 +461,22 @@ async fn apply_simulation_task_outcome(
             finished_unix_ms,
             EventPayload::SimCompleted(sim_event.clone()),
         )? {
+            return Ok(());
+        }
+
+        if outcome.status == RemoteSimulationStatus::Ok
+            && !append_event_with_owner(
+                &task.state_owner,
+                &task.writer,
+                &task.chain,
+                &task.next_seq_id,
+                finished_unix_ms,
+                build_execution_intent_created_payload(
+                    &candidate.opportunity.record,
+                    candidate.spec.block_number,
+                ),
+            )?
+        {
             return Ok(());
         }
 
@@ -2816,6 +2832,17 @@ fn build_bundle_submitted_payload(
         feature_engine_version: opportunity.feature_engine_version.clone(),
         scorer_version: opportunity.scorer_version.clone(),
         strategy_version: opportunity.strategy_version.clone(),
+    })
+}
+
+fn build_execution_intent_created_payload(
+    opportunity: &OpportunityRecord,
+    block_number: u64,
+) -> EventPayload {
+    EventPayload::ExecutionIntentCreated(ExecutionIntentCreated {
+        hash: opportunity.tx_hash,
+        mode: "shadow".to_owned(),
+        block_number,
     })
 }
 

@@ -213,6 +213,18 @@ pub struct BuilderLifecycleRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Execution journal projection derived from execution-intent and submission events.
+pub struct ExecutionJournalRecord {
+    pub hash: TxHash,
+    pub kind: String,
+    pub mode: Option<String>,
+    pub reason: Option<String>,
+    pub relay: Option<String>,
+    pub block_number: Option<u64>,
+    pub updated_unix_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 /// Transaction lifecycle projection derived from event-log status changes.
 pub struct TxLifecycleRecord {
     pub hash: TxHash,
@@ -306,6 +318,7 @@ pub struct InMemoryStorage {
     feature_summary_counts: FastMap<(String, String), u64>,
     opportunities: VecDeque<OpportunityRecord>,
     builder_lifecycle: VecDeque<BuilderLifecycleRecord>,
+    execution_journal: VecDeque<ExecutionJournalRecord>,
     tx_lifecycle: VecDeque<TxLifecycleRecord>,
     tx_lifecycle_counts: FastMap<TxHash, usize>,
     tx_lifecycle_lookup: FastMap<TxHash, TxLifecycleRecord>,
@@ -370,6 +383,7 @@ impl InMemoryStorage {
             feature_summary_counts: FastMap::default(),
             opportunities: VecDeque::new(),
             builder_lifecycle: VecDeque::new(),
+            execution_journal: VecDeque::new(),
             tx_lifecycle: VecDeque::new(),
             tx_lifecycle_counts: FastMap::default(),
             tx_lifecycle_lookup: FastMap::default(),
@@ -481,6 +495,18 @@ impl InMemoryStorage {
         self.bump_read_model_revision();
     }
 
+    /// Stores bounded execution journal records for shadow/live execution tracking.
+    pub fn upsert_execution_journal(&mut self, record: ExecutionJournalRecord) {
+        let start = Instant::now();
+        push_bounded(
+            &mut self.execution_journal,
+            record,
+            self.config.table_capacity,
+        );
+        self.record_write_latency(start.elapsed().as_nanos() as u64);
+        self.bump_read_model_revision();
+    }
+
     /// Upserts the latest transaction lifecycle projection for a hash.
     pub fn upsert_tx_lifecycle(&mut self, record: TxLifecycleRecord) {
         let start = Instant::now();
@@ -550,6 +576,10 @@ impl InMemoryStorage {
 
     pub fn builder_lifecycle(&self) -> &VecDeque<BuilderLifecycleRecord> {
         &self.builder_lifecycle
+    }
+
+    pub fn execution_journal(&self) -> &VecDeque<ExecutionJournalRecord> {
+        &self.execution_journal
     }
 
     /// Returns aggregated feature summary buckets sorted by count descending.
@@ -780,6 +810,10 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
         storage
             .upsert_builder_lifecycle(project_builder_lifecycle(applied, event.ingest_ts_unix_ms));
     }
+    if let Some(execution_journal) = project_execution_journal(&event.payload, event.ingest_ts_unix_ms)
+    {
+        storage.upsert_execution_journal(execution_journal);
+    }
 
     let lifecycle_update = match &event.payload {
         EventPayload::TxDecoded(decoded) => Some(TxLifecycleRecord {
@@ -834,6 +868,9 @@ fn apply_envelope(storage: &mut InMemoryStorage, event: &EventEnvelope) {
         | EventPayload::SimCompleted(_)
         | EventPayload::AssemblyDecisionApplied(_)
         | EventPayload::BundleSubmitted(_)
+        | EventPayload::ExecutionIntentCreated(_)
+        | EventPayload::ExecutionBlockedByRisk(_)
+        | EventPayload::ExecutionSubmitted(_)
         | EventPayload::TxReady(_)
         | EventPayload::TxBlocked(_) => None,
     };
@@ -1527,6 +1564,57 @@ fn project_builder_lifecycle(
         reason: payload.reason.clone(),
         block_number: payload.block_number,
         updated_unix_ms,
+    }
+}
+
+fn project_execution_journal(
+    payload: &EventPayload,
+    updated_unix_ms: i64,
+) -> Option<ExecutionJournalRecord> {
+    match payload {
+        EventPayload::ExecutionIntentCreated(intent) => Some(ExecutionJournalRecord {
+            hash: intent.hash,
+            kind: "ExecutionIntentCreated".to_owned(),
+            mode: Some(intent.mode.clone()),
+            reason: None,
+            relay: None,
+            block_number: Some(intent.block_number),
+            updated_unix_ms,
+        }),
+        EventPayload::ExecutionBlockedByRisk(blocked) => Some(ExecutionJournalRecord {
+            hash: blocked.hash,
+            kind: "ExecutionBlockedByRisk".to_owned(),
+            mode: None,
+            reason: Some(blocked.reason.clone()),
+            relay: None,
+            block_number: Some(blocked.block_number),
+            updated_unix_ms,
+        }),
+        EventPayload::ExecutionSubmitted(submitted) => Some(ExecutionJournalRecord {
+            hash: submitted.hash,
+            kind: "ExecutionSubmitted".to_owned(),
+            mode: None,
+            reason: None,
+            relay: Some(submitted.relay.clone()),
+            block_number: None,
+            updated_unix_ms,
+        }),
+        EventPayload::TxSeen(_)
+        | EventPayload::TxFetched(_)
+        | EventPayload::TxDecoded(_)
+        | EventPayload::TxReady(_)
+        | EventPayload::TxBlocked(_)
+        | EventPayload::CandidateQueued(_)
+        | EventPayload::SimDispatched(_)
+        | EventPayload::OppDetected(_)
+        | EventPayload::SimCompleted(_)
+        | EventPayload::AssemblyDecisionApplied(_)
+        | EventPayload::BundleSubmitted(_)
+        | EventPayload::TxReplaced(_)
+        | EventPayload::TxDropped(_)
+        | EventPayload::TxConfirmedProvisional(_)
+        | EventPayload::TxConfirmedFinal(_)
+        | EventPayload::TxReorged(_) => None,
     }
 }
 
