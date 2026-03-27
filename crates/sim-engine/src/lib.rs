@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod state_provider;
+mod fork_state;
 
 use common::{Address, TxHash};
 use event_log::TxDecoded;
@@ -114,6 +115,7 @@ pub enum SimulationFailCategory {
 pub enum SimulationMode<'a> {
     SyntheticDeterministic,
     RpcBacked(&'a dyn StateProvider),
+    RpcBackedFullState(&'a dyn StateProvider),
 }
 
 /// Runs a deterministic simulation batch without any external state lookups.
@@ -239,6 +241,10 @@ fn seed_sender_accounts(
     txs: &[SimulationTxInput],
     mode: SimulationMode<'_>,
 ) -> Result<()> {
+    if let SimulationMode::RpcBackedFullState(provider) = mode {
+        fork_state::prefetch_touched_full_state(provider, txs)?;
+    }
+
     let mut sender_start_nonce = BTreeMap::<Address, u64>::new();
     for tx in txs {
         sender_start_nonce
@@ -250,7 +256,9 @@ fn seed_sender_accounts(
     for (sender, nonce) in sender_start_nonce {
         let seeded = match mode {
             SimulationMode::SyntheticDeterministic => None,
-            SimulationMode::RpcBacked(provider) => provider.account_seed(sender)?,
+            SimulationMode::RpcBacked(provider) | SimulationMode::RpcBackedFullState(provider) => {
+                provider.account_seed(sender)?
+            }
         };
         // Deterministic mode fabricates funded senders, while RPC-backed mode
         // preserves upstream balance and nonce when available.

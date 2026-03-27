@@ -2769,7 +2769,7 @@ async fn simulate_remote_request_with_owner(
         simulate_with_mode(
             &chain_context,
             &inputs,
-            SimulationMode::RpcBacked(&provider),
+            SimulationMode::RpcBackedFullState(&provider),
         )
     })
     .await;

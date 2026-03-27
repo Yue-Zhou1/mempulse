@@ -17,6 +17,16 @@ pub trait StateProvider: Send + Sync {
     /// Returns the account seed for an address, or `None` when no external
     /// state is available.
     fn account_seed(&self, address: Address) -> Result<Option<AccountSeed>>;
+
+    /// Returns account bytecode when available in the backing state source.
+    fn account_code(&self, _address: Address) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Returns one storage slot value when available in the backing state source.
+    fn storage_slot(&self, _address: Address, _slot: [u8; 32]) -> Result<Option<[u8; 32]>> {
+        Ok(None)
+    }
 }
 
 /// State provider that always reports no external state.
