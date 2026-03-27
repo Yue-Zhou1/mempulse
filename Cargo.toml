@@ -14,6 +14,8 @@ members = [
   "crates/builder",
   "crates/runtime-core",
   "crates/bench",
+  "crates/executor",
+  "crates/risk-engine",
 ]
 resolver = "2"
 
